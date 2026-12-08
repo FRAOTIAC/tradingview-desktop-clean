@@ -8,7 +8,7 @@ A lightweight, zero-dependency launcher for **TradingView Desktop** that cleans 
 
 - **Hides promotional clutter**: Top-right upgrade/sale button (`Black Friday`, `Cyber Monday`, `Upgrade`, etc.) and the legend `Indicative data / Get primary feed` badge (keeps `Open / Closed` market status).
 - **Auto-dismisses promo popups**: Automatically closes `Go Pro` interstitials and seasonal sale modals/toasts while preserving broker order notifications.
-- **Disables chart zoom animations**: Removes smooth wheel-zoom easing, keyboard zoom transitions, and vertical price-scale auto-scale easing for instant, snappy zooming.
+- **Disables chart zoom & drag animations**: Removes smooth wheel-zoom easing, keyboard zoom transitions, drag/pan inertia fling, scroll-to-realtime glide, and vertical price-scale auto-scale easing for instant, snappy navigation.
 - **Survives app updates**: Never touches `/Applications/TradingView.app`. Zero npm dependencies (uses Node.js built-in `fetch` and `WebSocket`).
 
 ## Quick Start (macOS)

@@ -8,7 +8,7 @@
 
 - **隐藏推广与干扰元素**：隐藏右上角推广/升级按钮（`Black Friday`、`Cyber Monday`、`Upgrade` 等）以及图例区的 `Indicative data / Get primary feed` 提示（保留 `Open / Closed` 市场状态）。
 - **自动关闭促销弹窗**：自动点掉 `Go Pro` 升级拦截框与各类节日大促弹窗/提示，同时**保留券商下单通知**。
-- **关闭图表缩放动画**：移除滚轮/触控板缩放缓动、快捷键缩放补间与纵轴价格自动缩放缓动，恢复即刻响应的干脆手感。
+- **关闭图表缩放与拖动动画**：移除滚轮/触控板缩放缓动、快捷键缩放补间、鼠标拖动惯性滑行（fling）、回最新 K 线平滑滚动与纵轴价格自动缩放缓动，恢复即刻响应的干脆手感。
 - **零依赖、抗更新**：仅使用 Node.js 内置 `fetch` 与 `WebSocket`，无需 `npm install`，不触碰 `/Applications/TradingView.app` 原安装包。
 
 ## 快速开始（macOS）

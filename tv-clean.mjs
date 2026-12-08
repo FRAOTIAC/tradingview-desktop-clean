@@ -19,7 +19,7 @@ Options:
   --css=<path>         Path to custom CSS file (default: ./custom.css)
   --attach             Attach to an already running TradingView Desktop instance
   --once               Inject once and exit
-  --no-zoom-fix        Keep TradingView's default smooth zoom & auto-scale animations
+  --no-zoom-fix        Keep TradingView's default chart zoom & drag inertia animations
   --no-popup-dismiss   Disable automatic dismissal of Go Pro / holiday sale popups
   -h, --help           Show this help message`);
   process.exit(0);
@@ -106,10 +106,10 @@ const DISMISS_POPUPS_FN = `(() => {
   window.__tvCleanObserver.observe(document.documentElement, { childList: true, subtree: true });
 })()`;
 
-// Disable chart wheel-zoom, keyboard-zoom, and price auto-scale easing animations
+// Disable chart wheel-zoom, keyboard-zoom, drag/pan inertia fling, scroll-to-realtime, and price auto-scale easing
 const DISABLE_ZOOM_ANIMATION_FN = `(() => {
   if (!location.pathname.startsWith("/chart")) return "skip";
-  if (window.__tvCleanZoomPatched) return "patched";
+  if (window.__tvCleanAnimPatchedV2) return "patched";
   const cw = window.TradingViewApi?._chartWidgetCollection?.activeChartWidget?.value?.();
   const undoModel = cw?.model?.();
   const model = undoModel?.model?.();
@@ -120,6 +120,33 @@ const DISABLE_ZOOM_ANIMATION_FN = `(() => {
     cwProto._zoomOnWheel = function (e, t, i) {
       this.model().model().zoomTime(e, t, i);
     };
+  }
+
+  const pw = cw.paneWidgets?.()?.[0];
+  const pwProto = pw ? Object.getPrototypeOf(pw) : null;
+  if (pwProto) {
+    if (typeof pwProto._createMouseFling === "function") {
+      pwProto._createMouseFling = function () {
+        return null;
+      };
+    }
+    if (typeof pwProto._startScrollInertia === "function") {
+      pwProto._startScrollInertia = function () {
+        this._mouseFling = null;
+        this._scrollXAnimation = null;
+      };
+    }
+  }
+
+  const ts = model.timeScale?.();
+  const tsProto = ts ? Object.getPrototypeOf(ts) : null;
+  if (tsProto && typeof tsProto.scrollToRealtime === "function" && !tsProto.scrollToRealtime.__tvCleanWrapped) {
+    const origScrollToRealtime = tsProto.scrollToRealtime;
+    const wrapped = function (_animated, cb) {
+      return origScrollToRealtime.call(this, false, cb);
+    };
+    wrapped.__tvCleanWrapped = true;
+    tsProto.scrollToRealtime = wrapped;
   }
 
   const undoProto = Object.getPrototypeOf(undoModel);
@@ -168,7 +195,7 @@ const DISABLE_ZOOM_ANIMATION_FN = `(() => {
     }
   }
 
-  window.__tvCleanZoomPatched = true;
+  window.__tvCleanAnimPatchedV2 = true;
   return "patched-now";
 })()`;
 
