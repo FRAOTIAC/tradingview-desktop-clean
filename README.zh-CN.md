@@ -72,6 +72,12 @@ node tv-clean.mjs --attach --port=9222
 - **定位说明**：仅用于个人本地界面精简与关闭前端动画，不修改客户端二进制文件、不绕过任何付费订阅或数据源限制。
 - **左下角 TV 水印**：新版 TradingView Desktop 的主图左下角标志直接绘制在 `<canvas>` 中，纯 CSS 无法移除。
 
+## 致谢与参考
+
+- [Tradingview Plan Upgrade Interstitial Pop Ups](https://greasyfork.org/en/scripts/519311-tradingview-plan-upgrade-interstitial-pop-ups-desktop-and-mobile)（Konf）— 参考了 Go Pro 与各类节日促销弹窗的自动关闭规则。
+- [pinatq/larp-tradingview](https://github.com/pinatq/larp-tradingview) — 参考了 macOS 下通过本地 CDP 无侵入注入 TradingView Desktop 的思路。
+- [tradesdontlie/tradingview-mcp](https://github.com/tradesdontlie/tradingview-mcp) — 沿用 `127.0.0.1:9222` 调试端口约定，两者可共享端口同时运行。
+
 ## 开源协议
 
 [MIT](LICENSE)

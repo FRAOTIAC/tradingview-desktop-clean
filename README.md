@@ -72,6 +72,12 @@ node tv-clean.mjs --attach --port=9222
 - **Scope**: Only adjusts client-side presentation and animation behavior on your own device. Does not modify TradingView binaries, unlock paid features, or alter market data feeds.
 - **Bottom-left TV watermark**: Drawn on the chart `<canvas>` in current versions of TradingView Desktop, so pure CSS cannot hide it.
 
+## Credits
+
+- [Tradingview Plan Upgrade Interstitial Pop Ups](https://greasyfork.org/en/scripts/519311-tradingview-plan-upgrade-interstitial-pop-ups-desktop-and-mobile) by Konf — popup & holiday sale auto-dismiss selectors.
+- [pinatq/larp-tradingview](https://github.com/pinatq/larp-tradingview) — non-invasive macOS TradingView Desktop CDP injection approach.
+- [tradesdontlie/tradingview-mcp](https://github.com/tradesdontlie/tradingview-mcp) — TradingView Desktop `127.0.0.1:9222` CDP convention (coexists seamlessly on the same port).
+
 ## License
 
 [MIT](LICENSE)
