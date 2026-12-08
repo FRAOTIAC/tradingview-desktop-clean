@@ -1,0 +1,77 @@
+# tradingview-desktop-clean
+
+[English](README.md) | 中文
+
+面向 **TradingView Desktop** 的轻量级、零依赖启动工具。通过本地 Chromium DevTools Protocol（CDP）净化推广界面并关闭新版图表缩放动画——**不修改 `app.asar`、不破坏客户端签名、不怕官方自动更新**。
+
+## 功能
+
+- **隐藏推广与干扰元素**：隐藏右上角推广/升级按钮（`Black Friday`、`Cyber Monday`、`Upgrade` 等）以及图例区的 `Indicative data / Get primary feed` 提示（保留 `Open / Closed` 市场状态）。
+- **自动关闭促销弹窗**：自动点掉 `Go Pro` 升级拦截框与各类节日大促弹窗/提示，同时**保留券商下单通知**。
+- **关闭图表缩放动画**：移除滚轮/触控板缩放缓动、快捷键缩放补间与纵轴价格自动缩放缓动，恢复即刻响应的干脆手感。
+- **零依赖、抗更新**：仅使用 Node.js 内置 `fetch` 与 `WebSocket`，无需 `npm install`，不触碰 `/Applications/TradingView.app` 原安装包。
+
+## 快速开始（macOS）
+
+**环境要求**：macOS、[TradingView Desktop](https://www.tradingview.com/desktop/)、Node.js `>= 22`。
+
+```bash
+git clone https://github.com/FRAOTIAC/tradingview-desktop-clean.git
+cd tradingview-desktop-clean
+./scripts/install-macos.sh
+```
+
+> 如果想顺便在桌面生成原版图标的快捷方式，加上 `--desktop`：`./scripts/install-macos.sh --desktop`
+
+**日常使用**：
+1. 先按 `Cmd + Q` 完全退出正在运行的 TradingView。
+2. 从 Spotlight（聚焦搜索）或「应用程序」打开 **TradingView Clean**（无终端黑窗，图标与原版一致）。
+
+### 免安装直接运行
+
+```bash
+node tv-clean.mjs
+```
+
+### 自定义隐藏规则
+
+直接编辑 [custom.css](custom.css) 并保存，约 2.5 秒内自动热更新到所有已打开的标签页，无需重启客户端。
+
+## 命令行参数
+
+```bash
+node tv-clean.mjs --help
+```
+
+| 参数 | 说明 |
+| --- | --- |
+| `--port=9222` | 指定 `127.0.0.1` 本地调试端口（默认 `9222`，可与 `tradingview-mcp` 共存；也可通过 `TV_CDP_PORT` 设置） |
+| `--css=<path>` | 指定自定义 CSS 文件路径 |
+| `--attach` | 附着到已带调试端口运行的 TradingView 实例 |
+| `--once` | 仅对当前已打开标签页注入一次后退出 |
+| `--no-zoom-fix` | 保留 TradingView 默认的平滑缩放动画 |
+| `--no-popup-dismiss` | 关闭 Go Pro / 节日促销弹窗自动点击 |
+
+### Windows / Linux
+
+先带参数 `--remote-debugging-port=9222 --remote-debugging-address=127.0.0.1` 启动 TradingView Desktop，然后运行：
+
+```bash
+node tv-clean.mjs --attach --port=9222
+```
+
+## 卸载（macOS）
+
+```bash
+./scripts/uninstall-macos.sh
+```
+
+## 说明与安全提示
+
+- **本地调试端口**：本工具仅在 `127.0.0.1` 监听远程调试端口，但本机其他进程理论上也能访问该端口；如连接实盘券商账户，请自行评估本机安全环境。
+- **定位说明**：仅用于个人本地界面精简与关闭前端动画，不修改客户端二进制文件、不绕过任何付费订阅或数据源限制。
+- **左下角 TV 水印**：新版 TradingView Desktop 的主图左下角标志直接绘制在 `<canvas>` 中，纯 CSS 无法移除。
+
+## 开源协议
+
+[MIT](LICENSE)

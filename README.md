@@ -1,0 +1,77 @@
+# tradingview-desktop-clean
+
+English | [中文](README.zh-CN.md)
+
+A lightweight, zero-dependency launcher for **TradingView Desktop** that cleans up promotional UI clutter and disables chart zoom animations via Chromium DevTools Protocol (CDP) — **without modifying `app.asar` or breaking app signatures**.
+
+## What It Does
+
+- **Hides promotional clutter**: Top-right upgrade/sale button (`Black Friday`, `Cyber Monday`, `Upgrade`, etc.) and the legend `Indicative data / Get primary feed` badge (keeps `Open / Closed` market status).
+- **Auto-dismisses promo popups**: Automatically closes `Go Pro` interstitials and seasonal sale modals/toasts while preserving broker order notifications.
+- **Disables chart zoom animations**: Removes smooth wheel-zoom easing, keyboard zoom transitions, and vertical price-scale auto-scale easing for instant, snappy zooming.
+- **Survives app updates**: Never touches `/Applications/TradingView.app`. Zero npm dependencies (uses Node.js built-in `fetch` and `WebSocket`).
+
+## Quick Start (macOS)
+
+**Requirements**: macOS, [TradingView Desktop](https://www.tradingview.com/desktop/), and Node.js `>= 22`.
+
+```bash
+git clone https://github.com/FRAOTIAC/tradingview-desktop-clean.git
+cd tradingview-desktop-clean
+./scripts/install-macos.sh
+```
+
+> Add `--desktop` (`./scripts/install-macos.sh --desktop`) if you also want a Desktop shortcut with the TradingView icon.
+
+**Daily usage**:
+1. Quit TradingView (`Cmd + Q`) if it is already running.
+2. Launch **TradingView Clean** from Spotlight or `/Applications` (no Terminal window pops up).
+
+### Run Without Installing
+
+```bash
+node tv-clean.mjs
+```
+
+### Customize Hidden Elements
+
+Edit [custom.css](custom.css) and save — changes hot-reload to all open tabs within ~2.5 seconds without restarting TradingView.
+
+## Options
+
+```bash
+node tv-clean.mjs --help
+```
+
+| Flag | Description |
+| --- | --- |
+| `--port=9222` | Local CDP port on `127.0.0.1` (default `9222`, shared with `tradingview-mcp`, or set `TV_CDP_PORT`) |
+| `--css=<path>` | Use a custom CSS file path |
+| `--attach` | Attach to an already running TradingView Desktop instance |
+| `--once` | Inject once into all open tabs and exit |
+| `--no-zoom-fix` | Keep TradingView's default smooth zoom animations |
+| `--no-popup-dismiss` | Disable automatic closing of Go Pro / sale popups |
+
+### Windows / Linux
+
+Launch TradingView Desktop with `--remote-debugging-port=9222 --remote-debugging-address=127.0.0.1`, then run:
+
+```bash
+node tv-clean.mjs --attach --port=9222
+```
+
+## Uninstall (macOS)
+
+```bash
+./scripts/uninstall-macos.sh
+```
+
+## Notes & Security
+
+- **Local debugging port**: This tool starts TradingView Desktop with `--remote-debugging-port` bound to `127.0.0.1`. Any local process on your machine can connect to a local CDP port; consider this if you connect a live broker account.
+- **Scope**: Only adjusts client-side presentation and animation behavior on your own device. Does not modify TradingView binaries, unlock paid features, or alter market data feeds.
+- **Bottom-left TV watermark**: Drawn on the chart `<canvas>` in current versions of TradingView Desktop, so pure CSS cannot hide it.
+
+## License
+
+[MIT](LICENSE)

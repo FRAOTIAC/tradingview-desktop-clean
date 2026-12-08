@@ -1,0 +1,29 @@
+/* TradingView Desktop UI Cleanup Rules
+ * Edit & save while running: changes hot-reload to all open tabs within ~2.5s.
+ * 修改并保存后，运行中的脚本会在约 2.5 秒内自动热更新到所有标签页。
+ */
+
+/* 1. Top-right promo / upgrade button (Black Friday, Cyber Monday, Upgrade, etc.) */
+/* 1. 右上角推广/升级按钮（Black Friday / Cyber Monday / Upgrade 等） */
+div:has(> button[data-qa-id*="upgrade-button"]) {
+  display: none !important;
+}
+
+/* 2. Legend "Indicative data / Get primary feed" badge (keeps Open/Closed market status) */
+/* 2. 图表左上角 Indicative data / Get primary feed 提示（保留 Open / Closed 市场状态） */
+[data-qa-id="legend-source-item-status-data-mode"] {
+  display: none !important;
+}
+
+/* 3. Promo / offer toast popups (preserves broker order notifications) */
+/* 3. 推广/优惠类弹窗（保留券商订单通知 toast-group-expand-button-orders） */
+[class*="toastGroup-"]:has([data-name*="promo"]),
+[class*="toastGroup-"]:has([data-name*="offer"]) {
+  display: none !important;
+}
+
+/* 4. Fallback for DOM-based watermark logos (note: main chart corner TV mark is canvas-drawn) */
+/* 4. 兜底隐藏 DOM 形式的水印（注：新版主图左下角 TV 标志绘制在 Canvas 内，纯 CSS 无法移除） */
+a#tv-attr-logo {
+  display: none !important;
+}
