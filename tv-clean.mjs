@@ -20,6 +20,7 @@ Options:
   --attach             Attach to an already running TradingView Desktop instance
   --once               Inject once and exit
   --no-zoom-fix        Keep TradingView's default chart zoom & drag inertia animations
+  --no-time-lock       Disable time anchor lock (interval/symbol/replay) & RTH/ETH fallback
   --no-popup-dismiss   Disable automatic dismissal of Go Pro / holiday sale popups
   -h, --help           Show this help message`);
   process.exit(0);
@@ -28,6 +29,7 @@ Options:
 const attachMode = args.includes("--attach");
 const onceMode = args.includes("--once");
 const disableZoomFix = args.includes("--no-zoom-fix");
+const disableTimeLock = args.includes("--no-time-lock");
 const disablePopupDismiss = args.includes("--no-popup-dismiss");
 const portArg = args.find((a) => a.startsWith("--port="));
 const cssArg = args.find((a) => a.startsWith("--css="));
@@ -195,6 +197,226 @@ const DISABLE_ZOOM_ANIMATION_FN = `(() => {
   return "patched-now";
 })()`;
 
+// Keep chart anchored at current historical time on interval/symbol change & replay exit,
+// and gracefully revert RTH/ETH/24h session switch if historical data is unavailable.
+const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
+  if (!location.pathname.startsWith("/chart")) return "skip";
+  if (window.__tvCleanTimeLockV1) return "patched";
+
+  const cw = window.TradingViewApi?._chartWidgetCollection?.activeChartWidget?.value?.();
+  const model = cw?.model?.()?.model?.();
+  const series = model?.mainSeries?.();
+  if (!cw || !model || !series) return "pending";
+
+  const showToast = (msg) => {
+    let el = document.getElementById("tv-clean-toast");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "tv-clean-toast";
+      Object.assign(el.style, {
+        position: "fixed",
+        bottom: "48px",
+        left: "50%",
+        transform: "translateX(-50%)",
+        zIndex: "999999",
+        background: "rgba(24, 28, 36, 0.92)",
+        color: "#e6edf3",
+        border: "1px solid rgba(255, 255, 255, 0.14)",
+        borderRadius: "8px",
+        padding: "8px 14px",
+        fontSize: "12px",
+        fontFamily: "-apple-system, BlinkMacSystemFont, sans-serif",
+        boxShadow: "0 6px 20px rgba(0, 0, 0, 0.35)",
+        pointerEvents: "none",
+        transition: "opacity 0.2s ease",
+        opacity: "0",
+      });
+      document.body.appendChild(el);
+    }
+    el.textContent = msg;
+    el.style.opacity = "1";
+    clearTimeout(el.__hideTimer);
+    el.__hideTimer = setTimeout(() => { el.style.opacity = "0"; }, 3500);
+  };
+
+  const getHistoryAnchorMs = (m) => {
+    try {
+      const ts = m.timeScale?.();
+      const s = m.mainSeries?.();
+      if (!ts || !s) return null;
+      // Only lock time when user is scrolled back into history (not at realtime latest bar)
+      if (ts.rightOffset() >= -5) return null;
+      const range = ts.visibleBarsStrictRange?.();
+      if (range) {
+        const midIdx = Math.round((range.firstBar() + range.lastBar()) / 2);
+        const bars = s.bars?.();
+        const item = bars?.search?.(midIdx) || bars?.valueAt?.(midIdx);
+        const sec = Array.isArray(item) ? item[0] : item?.value?.[0];
+        if (Number.isFinite(sec) && sec > 0) return sec * 1000;
+      }
+      const vr = window.TradingViewApi?.activeChart?.()?.getVisibleRange?.();
+      if (vr && Number.isFinite(vr.from) && Number.isFinite(vr.to)) {
+        return Math.round(((vr.from + vr.to) / 2) * 1000);
+      }
+    } catch {}
+    return null;
+  };
+
+  const scheduleGoto = (m, s, anchorMs) => {
+    if (!Number.isFinite(anchorMs) || anchorMs <= 0) return;
+    if (s.__tvCleanCancelGoto) s.__tvCleanCancelGoto();
+
+    let done = false;
+    const events = s.dataEvents?.();
+    const completedEv = events?.completed?.();
+    const cleanup = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timeoutId);
+      try { completedEv?.unsubscribe?.(null, onCompleted); } catch {}
+      s.__tvCleanCancelGoto = null;
+    };
+
+    const runGoto = () => {
+      cleanup();
+      if (s.isStatusError?.() || s.bars?.()?.isEmpty?.()) return;
+      Promise.resolve(
+        m.gotoTime?.(anchorMs, {
+          targetPointAlignment: "center",
+          alignIfTargetPointIsVisible: true,
+          autoscaleAfterScroll: true,
+        })
+      ).finally(() => {
+        setTimeout(() => { try { s.clearGotoDateResult?.(); } catch {} }, 100);
+      });
+    };
+
+    const onCompleted = () => setTimeout(runGoto, 40);
+    try { completedEv?.subscribe?.(null, onCompleted, true); } catch {}
+    const timeoutId = setTimeout(runGoto, 3500);
+    s.__tvCleanCancelGoto = cleanup;
+  };
+
+  const armSessionGuard = (m, s, prevSession, targetSession, anchorMs, origSetSymbolParams) => {
+    if (s.__tvCleanDisarmSession) s.__tvCleanDisarmSession();
+    let settled = false;
+    const events = s.dataEvents?.();
+    const statusEv = s.onStatusChanged?.();
+    const errEv = events?.seriesError?.();
+    const symErrEv = events?.symbolError?.();
+    const completedEv = events?.completed?.();
+
+    const disarm = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { statusEv?.unsubscribe?.(null, onErrorCheck); } catch {}
+      try { errEv?.unsubscribe?.(null, onError); } catch {}
+      try { symErrEv?.unsubscribe?.(null, onError); } catch {}
+      try { completedEv?.unsubscribe?.(null, onCompleted); } catch {}
+      s.__tvCleanDisarmSession = null;
+    };
+
+    const revert = () => {
+      if (settled) return;
+      disarm();
+      if (s.__tvCleanCancelGoto) s.__tvCleanCancelGoto();
+      s.__tvCleanRevertingSession = true;
+      try {
+        const proxy = s.sessionIdProxyProperty?.();
+        if (proxy && typeof proxy.setValue === "function") {
+          proxy.setValue(prevSession);
+        } else {
+          origSetSymbolParams.call(s, { ...s.symbolParams(), session: prevSession });
+        }
+        const labelMap = { regular: "RTH", extended: "ETH", electronic: "24h" };
+        const tLabel = labelMap[targetSession] || targetSession;
+        const pLabel = labelMap[prevSession] || prevSession;
+        showToast(\`当前历史区间无 \${tLabel} 数据，已自动保持 \${pLabel}\`);
+        if (anchorMs) scheduleGoto(m, s, anchorMs);
+      } finally {
+        setTimeout(() => { s.__tvCleanRevertingSession = false; }, 0);
+      }
+    };
+
+    const onError = () => revert();
+    const onErrorCheck = () => {
+      if (s.isStatusError?.() || s.seriesErrorMessage?.()) revert();
+    };
+    const onCompleted = () => {
+      if (s.isStatusError?.() || s.seriesErrorMessage?.() || s.bars?.()?.isEmpty?.()) {
+        revert();
+      } else {
+        disarm();
+        if (anchorMs) scheduleGoto(m, s, anchorMs);
+      }
+    };
+
+    try { statusEv?.subscribe?.(null, onErrorCheck); } catch {}
+    try { errEv?.subscribe?.(null, onError); } catch {}
+    try { symErrEv?.subscribe?.(null, onError); } catch {}
+    try { completedEv?.subscribe?.(null, onCompleted, true); } catch {}
+    const timer = setTimeout(disarm, 6000);
+    s.__tvCleanDisarmSession = disarm;
+  };
+
+  // 1 & 2 & 4: Hook MainSeries.prototype.setSymbolParams (interval, symbol, and RTH/ETH/24h session)
+  const seriesProto = Object.getPrototypeOf(series);
+  if (seriesProto && typeof seriesProto.setSymbolParams === "function" && !seriesProto.setSymbolParams.__tvCleanWrapped) {
+    const origSetSymbolParams = seriesProto.setSymbolParams;
+    const wrapped = function (params) {
+      if (this.__tvCleanRevertingSession || !params) {
+        return origSetSymbolParams.call(this, params);
+      }
+      let cmp = null;
+      try { cmp = this.compareSymbolParams?.(params); } catch {}
+      const m = this.model?.();
+      const inReplay = m?.isInReplay?.();
+      const anchorMs = m && !inReplay ? getHistoryAnchorMs(m) : null;
+      const prevSession = this.sessionId?.();
+
+      const res = origSetSymbolParams.call(this, params);
+
+      if (m && !inReplay && cmp) {
+        if (cmp.sessionChanged && prevSession && params.session && prevSession !== params.session) {
+          armSessionGuard(m, this, prevSession, params.session, anchorMs, origSetSymbolParams);
+        } else if ((cmp.intervalChanged || cmp.symbolChanged) && anchorMs) {
+          scheduleGoto(m, this, anchorMs);
+        }
+      }
+      return res;
+    };
+    wrapped.__tvCleanWrapped = true;
+    seriesProto.setSymbolParams = wrapped;
+  }
+
+  // 3: Hook ChartModel.prototype.switchToRealtime (stay at replay bar time when exiting Bar Replay)
+  const modelProto = Object.getPrototypeOf(model);
+  if (modelProto && typeof modelProto.switchToRealtime === "function" && !modelProto.switchToRealtime.__tvCleanWrapped) {
+    const origSwitchToRealtime = modelProto.switchToRealtime;
+    const wrapped = function (...args) {
+      let replayMs = null;
+      try {
+        if (this.isInReplay?.()) {
+          const lastBar = this._mainSeries?.bars?.()?.last?.();
+          const sec = lastBar?.value?.[0];
+          if (Number.isFinite(sec) && sec > 0) replayMs = sec * 1000;
+        }
+      } catch {}
+      const res = origSwitchToRealtime.apply(this, args);
+      if (replayMs && this._mainSeries) {
+        scheduleGoto(this, this._mainSeries, replayMs);
+      }
+      return res;
+    };
+    wrapped.__tvCleanWrapped = true;
+    modelProto.switchToRealtime = wrapped;
+  }
+
+  window.__tvCleanTimeLockV1 = true;
+  return "patched-now";
+})()`;
+
 function buildInjectExpr(cssText) {
   return `(() => {
     if (!location.hostname.endsWith("tradingview.com")) return "skip";
@@ -217,6 +439,11 @@ function buildInjectExpr(cssText) {
     const zoomStatus = ${DISABLE_ZOOM_ANIMATION_FN};
     if (zoomStatus === "pending") return "pending";
     if (zoomStatus === "patched-now") status = "updated";
+    `}
+    ${disableTimeLock ? "" : `
+    const lockStatus = ${TIME_LOCK_AND_SESSION_GUARD_FN};
+    if (lockStatus === "pending") return "pending";
+    if (lockStatus === "patched-now") status = "updated";
     `}
     return status;
   })()`;

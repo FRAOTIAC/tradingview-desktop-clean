@@ -9,6 +9,7 @@
 - **隐藏推广与干扰元素**：隐藏右上角推广/升级按钮（`Black Friday`、`Cyber Monday`、`Upgrade` 等）以及图例区的 `Indicative data / Get primary feed` 提示（保留 `Open / Closed` 市场状态）。
 - **自动关闭促销弹窗**：自动点掉 `Go Pro` 升级拦截框与各类节日大促弹窗/提示，同时**保留券商下单通知**。
 - **关闭图表缩放与拖动动画**：移除滚轮/触控板缩放缓动、快捷键缩放补间、鼠标拖动惯性滑行（fling）、回最新 K 线平滑滚动与纵轴价格自动缩放缓动，恢复即刻响应的干脆手感。
+- **历史时间锚点保持与时段切换防报错**：翻看历史图表时，切换时间周期、切换标的或退出 K 线回放（Bar Replay）自动保持在当前历史时间（在最新实时位置时保持实时不干预）；切换 RTH / ETH / 24h 若遇到历史无数据报错，自动回退至原可用时段并轻量提示。
 - **零依赖、抗更新**：仅使用 Node.js 内置 `fetch` 与 `WebSocket`，无需 `npm install`，不触碰 `/Applications/TradingView.app` 原安装包。
 
 ## 快速开始（macOS）
@@ -49,7 +50,8 @@ node tv-clean.mjs --help
 | `--css=<path>` | 指定自定义 CSS 文件路径 |
 | `--attach` | 附着到已带调试端口运行的 TradingView 实例 |
 | `--once` | 仅对当前已打开标签页注入一次后退出 |
-| `--no-zoom-fix` | 保留 TradingView 默认的平滑缩放动画 |
+| `--no-zoom-fix` | 保留 TradingView 默认的缩放与拖动惯性动画 |
+| `--no-time-lock` | 关闭历史时间锚点保持与 RTH/ETH/24h 防报错回退 |
 | `--no-popup-dismiss` | 关闭 Go Pro / 节日促销弹窗自动点击 |
 
 ### Windows / Linux
