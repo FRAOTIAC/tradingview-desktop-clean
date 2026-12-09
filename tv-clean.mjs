@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, watch } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const STYLE_ID = "tv-clean-style";
-const POLL_MS = 2500;
+const POLL_MS = 3000;
 const DEFAULT_CDP_PORT = 9222;
 
 const args = process.argv.slice(2);
@@ -106,14 +106,21 @@ const DISMISS_POPUPS_FN = `(() => {
   window.__tvCleanObserver.observe(document.documentElement, { childList: true, subtree: true });
 })()`;
 
-// Disable chart wheel-zoom, keyboard-zoom, drag/pan inertia fling, scroll-to-realtime, and price auto-scale easing
+// Disable chart wheel-zoom, keyboard-zoom, drag/pan inertia fling, scroll-to-realtime, and price auto-scale easing.
+// Only marks patched once all chart primitives (cw, undoModel, model, paneWidget, timeScale, easer) are mounted.
 const DISABLE_ZOOM_ANIMATION_FN = `(() => {
   if (!location.pathname.startsWith("/chart")) return "skip";
-  if (window.__tvCleanAnimPatchedV2) return "patched";
+  if (window.__tvCleanAnimPatchedV3) return "patched";
+
   const cw = window.TradingViewApi?._chartWidgetCollection?.activeChartWidget?.value?.();
   const undoModel = cw?.model?.();
   const model = undoModel?.model?.();
-  if (!cw || !undoModel || !model) return "pending";
+  const pw = cw?.paneWidgets?.()?.[0];
+  const ts = model?.timeScale?.();
+  const panes = model?.panes?.() || [];
+  const firstEaser = panes[0]?.defaultPriceScale?.()?.autoScaleEaser?.();
+
+  if (!cw || !undoModel || !model || !pw || !ts || !firstEaser) return "pending";
 
   const cwProto = Object.getPrototypeOf(cw);
   if (cwProto && typeof cwProto._zoomOnWheel === "function") {
@@ -122,8 +129,7 @@ const DISABLE_ZOOM_ANIMATION_FN = `(() => {
     };
   }
 
-  const pw = cw.paneWidgets?.()?.[0];
-  const pwProto = pw ? Object.getPrototypeOf(pw) : null;
+  const pwProto = Object.getPrototypeOf(pw);
   if (pwProto) {
     if (typeof pwProto._createMouseFling === "function") {
       pwProto._createMouseFling = function () {
@@ -138,8 +144,7 @@ const DISABLE_ZOOM_ANIMATION_FN = `(() => {
     }
   }
 
-  const ts = model.timeScale?.();
-  const tsProto = ts ? Object.getPrototypeOf(ts) : null;
+  const tsProto = Object.getPrototypeOf(ts);
   if (tsProto && typeof tsProto.scrollToRealtime === "function" && !tsProto.scrollToRealtime.__tvCleanWrapped) {
     const origScrollToRealtime = tsProto.scrollToRealtime;
     const wrapped = function (_animated, cb) {
@@ -173,120 +178,167 @@ const DISABLE_ZOOM_ANIMATION_FN = `(() => {
     };
   }
 
-  const panes = model.panes?.() || [];
-  let easerPatched = false;
+  const easerProto = Object.getPrototypeOf(firstEaser);
+  if (easerProto && typeof easerProto.offer === "function") {
+    easerProto.offer = function (_cur, target) {
+      this._target = null;
+      this._held = null;
+      this._armed = false;
+      return target;
+    };
+  }
   for (const pane of panes) {
-    const ps = pane?.defaultPriceScale?.();
-    const easer = ps?.autoScaleEaser?.();
-    if (easer) {
-      if (!easerPatched) {
-        const easerProto = Object.getPrototypeOf(easer);
-        if (easerProto && typeof easerProto.offer === "function") {
-          easerProto.offer = function (_cur, target) {
-            this._target = null;
-            this._held = null;
-            this._armed = false;
-            return target;
-          };
-          easerPatched = true;
-        }
-      }
-      easer.finish?.();
-    }
+    pane?.defaultPriceScale?.()?.autoScaleEaser?.()?.finish?.();
   }
 
-  window.__tvCleanAnimPatchedV2 = true;
+  window.__tvCleanAnimPatchedV3 = true;
   return "patched-now";
 })()`;
 
-async function injectTarget(wsUrl, cssText) {
-  const ws = new WebSocket(wsUrl);
-  await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("WS connect timeout")), 4000);
-    ws.addEventListener("open", () => { clearTimeout(timer); resolve(); }, { once: true });
-    ws.addEventListener("error", (e) => { clearTimeout(timer); reject(e); }, { once: true });
-  });
+function buildInjectExpr(cssText) {
+  return `(() => {
+    if (!location.hostname.endsWith("tradingview.com")) return "skip";
+    if (document.readyState === "loading" || !document.head) return "loading";
+    const id = ${JSON.stringify(STYLE_ID)};
+    const css = ${JSON.stringify(cssText)};
+    let el = document.getElementById(id);
+    if (!el) {
+      el = document.createElement("style");
+      el.id = id;
+      document.head.appendChild(el);
+    }
+    let status = "unchanged";
+    if (el.textContent !== css) {
+      el.textContent = css;
+      status = "updated";
+    }
+    ${disablePopupDismiss ? "" : `${DISMISS_POPUPS_FN};`}
+    ${disableZoomFix ? "" : `
+    const zoomStatus = ${DISABLE_ZOOM_ANIMATION_FN};
+    if (zoomStatus === "pending") return "pending";
+    if (zoomStatus === "patched-now") status = "updated";
+    `}
+    return status;
+  })()`;
+}
 
-  try {
-    const expr = `(() => {
-      if (document.readyState === "loading" || !document.head) return "loading";
-      const id = ${JSON.stringify(STYLE_ID)};
-      const css = ${JSON.stringify(cssText)};
-      let el = document.getElementById(id);
-      if (!el) {
-        el = document.createElement("style");
-        el.id = id;
-        document.head.appendChild(el);
-      }
-      let status = "unchanged";
-      if (el.textContent !== css) {
-        el.textContent = css;
-        status = "updated";
-      }
-      ${disablePopupDismiss ? "" : `${DISMISS_POPUPS_FN};`}
-      ${disableZoomFix ? "" : `
-      const zoomStatus = ${DISABLE_ZOOM_ANIMATION_FN};
-      if (zoomStatus === "pending") return "loading";
-      if (zoomStatus === "patched-now") status = "updated";
-      `}
-      return status;
-    })()`;
+// Persistent per-tab CDP session so reloads (Cmd+R, tab wake/sleep, navigation) re-inject automatically
+class TabSession {
+  constructor(target, getCss, onClose) {
+    this.id = target.id;
+    this.wsUrl = target.webSocketDebuggerUrl;
+    this.getCss = getCss;
+    this.onClose = onClose;
+    this.ws = null;
+    this.reqId = 1;
+    this.pending = new Map();
+    this.retryTimer = null;
+    this.closed = false;
+  }
 
-    return await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("CDP eval timeout")), 4000);
-      ws.addEventListener("message", (ev) => {
-        const msg = JSON.parse(ev.data);
-        if (msg.id === 1) {
-          clearTimeout(timer);
-          if (msg.error) reject(new Error(JSON.stringify(msg.error)));
-          else resolve(msg.result?.result?.value ?? "ok");
-        }
-      });
-      ws.send(JSON.stringify({
-        id: 1,
-        method: "Runtime.evaluate",
-        params: { expression: expr, returnByValue: true },
-      }));
+  async connect() {
+    this.ws = new WebSocket(this.wsUrl);
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("WS connect timeout")), 4000);
+      this.ws.addEventListener("open", () => { clearTimeout(timer); resolve(); }, { once: true });
+      this.ws.addEventListener("error", (e) => { clearTimeout(timer); reject(e); }, { once: true });
     });
-  } finally {
-    ws.close();
+
+    this.ws.addEventListener("message", (ev) => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      if (msg.id && this.pending.has(msg.id)) {
+        const { resolve, reject, timer } = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        clearTimeout(timer);
+        if (msg.error) reject(new Error(JSON.stringify(msg.error)));
+        else resolve(msg.result);
+      } else if (
+        msg.method === "Page.domContentEventFired" ||
+        msg.method === "Page.loadEventFired" ||
+        msg.method === "Page.navigatedWithinDocument"
+      ) {
+        this.applyWithRetry(0);
+      }
+    });
+
+    this.ws.addEventListener("close", () => this.dispose());
+    this.ws.addEventListener("error", () => this.dispose());
+
+    await this.send("Page.enable").catch(() => {});
+  }
+
+  send(method, params = {}) {
+    if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error("WebSocket not open"));
+    }
+    const id = this.reqId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP timeout: ${method}`));
+      }, 4000);
+      this.pending.set(id, { resolve, reject, timer });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async applyOnce() {
+    const css = this.getCss();
+    if (!css) return "no-css";
+    const res = await this.send("Runtime.evaluate", {
+      expression: buildInjectExpr(css.text),
+      returnByValue: true,
+    });
+    return res?.result?.value ?? "ok";
+  }
+
+  async applyWithRetry(attempt = 0) {
+    if (this.closed) return "closed";
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    try {
+      const status = await this.applyOnce();
+      if ((status === "loading" || status === "pending") && attempt < 40) {
+        this.retryTimer = setTimeout(() => this.applyWithRetry(attempt + 1), 600);
+      } else if (status === "updated") {
+        console.log(`[tv-clean] Updated tab ${this.id.slice(0, 8)}`);
+      }
+      return status;
+    } catch {
+      if (attempt < 5 && !this.closed) {
+        this.retryTimer = setTimeout(() => this.applyWithRetry(attempt + 1), 800);
+      }
+      return "error";
+    }
+  }
+
+  dispose() {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    for (const { reject, timer } of this.pending.values()) {
+      clearTimeout(timer);
+      reject(new Error("Session closed"));
+    }
+    this.pending.clear();
+    try { this.ws?.close(); } catch {}
+    this.onClose?.(this.id);
   }
 }
 
-// Track already-injected targets so we don't repeatedly open WebSockets to them
-const injected = new Map(); // targetId -> `${url}|${cssHash}`
-
-async function syncAllTabs(port, css) {
+async function listTvPages(port) {
   const res = await fetch(`http://127.0.0.1:${port}/json/list`);
   const targets = await res.json();
-  const pages = targets.filter(
+  return targets.filter(
     (t) =>
       t.type === "page" &&
       t.webSocketDebuggerUrl &&
       t.url &&
       t.url.startsWith("https://www.tradingview.com/")
   );
-
-  const activeIds = new Set(pages.map((p) => p.id));
-  for (const id of injected.keys()) {
-    if (!activeIds.has(id)) injected.delete(id);
-  }
-
-  let updated = 0;
-  for (const page of pages) {
-    const sig = `${page.url}|${css.hash}`;
-    if (!onceMode && injected.get(page.id) === sig) continue;
-    try {
-      const status = await injectTarget(page.webSocketDebuggerUrl, css.text);
-      if (status !== "loading") {
-        injected.set(page.id, sig);
-        if (status === "updated") updated++;
-      }
-    } catch {
-      // Tab may still be initializing; retry on next poll
-    }
-  }
-  return { total: pages.length, updated };
 }
 
 async function waitForPort(port, timeoutMs = 25000) {
@@ -347,31 +399,82 @@ async function main() {
     process.exit(1);
   }
 
-  const runOnce = async () => {
-    const css = readCss();
-    if (!css) return;
-    const { total, updated } = await syncAllTabs(port, css);
-    if (updated > 0 || onceMode) {
-      console.log(`[tv-clean] Checked ${total} tab(s), updated ${updated}.`);
+  let cachedCss = readCss();
+  const getCss = () => cachedCss;
+
+  if (onceMode) {
+    const pages = await listTvPages(port);
+    let updated = 0;
+    for (const page of pages) {
+      const s = new TabSession(page, getCss);
+      try {
+        await s.connect();
+        const st = await s.applyOnce();
+        if (st === "updated") updated++;
+      } catch {} finally {
+        s.dispose();
+      }
+    }
+    console.log(`[tv-clean] Checked ${pages.length} tab(s), updated ${updated}.`);
+    return;
+  }
+
+  const sessions = new Map(); // targetId -> TabSession
+
+  const syncTargets = async () => {
+    const pages = await listTvPages(port);
+    const activeIds = new Set(pages.map((p) => p.id));
+
+    for (const [id, session] of sessions) {
+      if (!activeIds.has(id)) session.dispose();
+    }
+
+    for (const page of pages) {
+      if (sessions.has(page.id)) continue;
+      const session = new TabSession(page, getCss, (id) => sessions.delete(id));
+      sessions.set(page.id, session);
+      try {
+        await session.connect();
+        await session.applyWithRetry(0);
+      } catch {
+        session.dispose();
+      }
     }
   };
 
-  await runOnce();
-  if (onceMode) return;
+  // Hot-reload custom.css immediately on save
+  let cssWatchTimer = null;
+  try {
+    watch(CSS_PATH, () => {
+      if (cssWatchTimer) clearTimeout(cssWatchTimer);
+      cssWatchTimer = setTimeout(() => {
+        const next = readCss();
+        if (!next || next.hash === cachedCss?.hash) return;
+        cachedCss = next;
+        console.log("[tv-clean] custom.css changed, pushing to all open tabs...");
+        for (const session of sessions.values()) {
+          session.applyWithRetry(0);
+        }
+      }, 150);
+    });
+  } catch {}
 
-  console.log(`[tv-clean] Watching 127.0.0.1:${port} (CSS: ${CSS_PATH})`);
+  await syncTargets();
+  console.log(`[tv-clean] Watching 127.0.0.1:${port} (${sessions.size} tab(s), CSS: ${CSS_PATH})`);
+
   let consecutiveErrors = 0;
   let busy = false;
   setInterval(async () => {
     if (busy) return;
     busy = true;
     try {
-      await runOnce();
+      await syncTargets();
       consecutiveErrors = 0;
     } catch {
       consecutiveErrors++;
       if (consecutiveErrors >= 5) {
         console.log("[tv-clean] TradingView closed, exiting.");
+        for (const s of sessions.values()) s.dispose();
         process.exit(0);
       }
     } finally {
