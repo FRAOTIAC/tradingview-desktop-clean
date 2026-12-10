@@ -2,15 +2,15 @@
 
 English | [中文](README.zh-CN.md)
 
-A lightweight, zero-dependency launcher for **TradingView Desktop** that cleans up promotional UI clutter and disables chart zoom animations via Chromium DevTools Protocol (CDP) — **without modifying `app.asar` or breaking app signatures**.
+A lightweight, zero-dependency launcher for **TradingView Desktop** that cleans up promotional clutter, removes chart zoom/drag animations, and locks historical chart time across switches via local CDP — **without modifying `app.asar` or breaking app signatures**.
 
 ## What It Does
 
 - **Hides promotional clutter**: Top-right upgrade/sale button (`Black Friday`, `Cyber Monday`, `Upgrade`, etc.) and the legend `Indicative data / Get primary feed` badge (keeps `Open / Closed` market status).
 - **Auto-dismisses promo popups**: Automatically closes `Go Pro` interstitials and seasonal sale modals/toasts while preserving broker order notifications.
 - **Disables chart zoom & drag animations**: Removes smooth wheel-zoom easing, keyboard zoom transitions, drag/pan inertia fling, scroll-to-realtime glide, and vertical price-scale auto-scale easing for instant, snappy navigation.
-- **Historical time-anchor lock & session guard**: Keeps your chart anchored at the current historical timestamp when switching timeframes, switching symbols, or exiting Bar Replay (while staying at realtime when viewing the latest bar). Automatically reverts to the previous working session (e.g., RTH) with a toast if switching to ETH/24h hits a historical no-data error.
-- **Survives app updates**: Never touches `/Applications/TradingView.app`. Zero npm dependencies (uses Node.js built-in `fetch` and `WebSocket`).
+- **Historical time-anchor lock & session guard**: Keeps your chart at the current historical range on the first request when switching timeframes, switching symbols, or exiting Bar Replay (stays at realtime when viewing the latest bar). Preserves your anchor if a symbol/intraday timeframe hits its earliest data limit, and reverts RTH/ETH/24h switches automatically if historical session data is unavailable.
+- **Survives updates & reloads**: Never touches `/Applications/TradingView.app`. Uses persistent per-tab CDP sessions (survives `Cmd + R` and tab wake) with zero npm dependencies (Node.js built-in `fetch` and `WebSocket`).
 
 ## Quick Start (macOS)
 
@@ -36,7 +36,7 @@ node tv-clean.mjs
 
 ### Customize Hidden Elements
 
-Edit [custom.css](custom.css) and save — changes hot-reload to all open tabs within ~2.5 seconds without restarting TradingView.
+Edit [custom.css](custom.css) and save — changes hot-reload to all open tabs immediately without restarting TradingView.
 
 ## Options
 
