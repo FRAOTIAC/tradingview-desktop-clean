@@ -201,7 +201,7 @@ const DISABLE_ZOOM_ANIMATION_FN = `(() => {
 // and gracefully revert RTH/ETH/24h session switch if historical data is unavailable.
 const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
   if (!location.pathname.startsWith("/chart")) return "skip";
-  if (window.__tvCleanTimeLockV2) return "patched";
+  if (window.__tvCleanTimeLockV3) return "patched";
 
   const cw = window.TradingViewApi?._chartWidgetCollection?.activeChartWidget?.value?.();
   const model = cw?.model?.()?.model?.();
@@ -210,6 +210,27 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
 
   const fmtDate = (ms) => {
     try { return new Date(ms).toISOString().slice(0, 10); } catch { return ""; }
+  };
+
+  const computeHalfSpanMs = (intervalStr) => {
+    const iv = String(intervalStr || "1D").toUpperCase();
+    const DAY = 86400e3;
+    const m = iv.match(/^(\\d*)([SMHDW])$/);
+    if (m) {
+      const n = Number(m[1] || 1);
+      const unit = m[2];
+      if (unit === "M") return n * 30 * DAY * 60;
+      if (unit === "W") return n * 7 * DAY * 60;
+      if (unit === "D") return n * DAY * 90;
+      if (unit === "H") return n * 3600e3 * 120;
+      if (unit === "S") return n * 1000 * 180;
+    }
+    const mins = Number(iv);
+    if (Number.isFinite(mins) && mins > 0) {
+      // Intraday bars: ~60 bars each side adjusted for non-trading hours
+      return Math.max(mins * 60e3 * 150, 2 * 3600e3);
+    }
+    return 90 * DAY;
   };
 
   const showToast = (msg) => {
@@ -243,51 +264,65 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     el.__hideTimer = setTimeout(() => { el.style.opacity = "0"; }, 4000);
   };
 
-  // Clear sticky anchor when user manually drags/zooms the chart
+  // Clear sticky anchor when user manually drags the chart
   const ts0 = model.timeScale?.();
   if (ts0 && !ts0.__tvCleanStickyScrollBound) {
     ts0.__tvCleanStickyScrollBound = true;
-    const origStartScroll = Object.getPrototypeOf(ts0).startScroll;
-    if (typeof origStartScroll === "function" && !origStartScroll.__tvCleanStickyWrapped) {
+    const tsProto = Object.getPrototypeOf(ts0);
+    const origStartScroll = tsProto.startScroll.__tvCleanStickyOrig || tsProto.startScroll;
+    if (typeof origStartScroll === "function") {
       const wrappedScroll = function (...args) {
         const s = this._model?.mainSeries?.();
-        if (s && !s.__tvCleanProgrammaticMove) s.__tvCleanStickyAnchorMs = null;
+        if (s && !s.__tvCleanProgrammaticMove) s.__tvCleanStickyAnchor = null;
         return origStartScroll.apply(this, args);
       };
-      wrappedScroll.__tvCleanStickyWrapped = true;
-      Object.getPrototypeOf(ts0).startScroll = wrappedScroll;
+      wrappedScroll.__tvCleanStickyOrig = origStartScroll;
+      tsProto.startScroll = wrappedScroll;
     }
   }
 
-  const getHistoryAnchorMs = (m) => {
+  const getHistoryAnchor = (m) => {
     try {
       const ts = m.timeScale?.();
       const s = m.mainSeries?.();
       if (!ts || !s) return null;
-      // If a previous switch hit EOD (e.g. 1D 2005 -> 15m EOD 2025), preserve original 2005 anchor
-      if (Number.isFinite(s.__tvCleanStickyAnchorMs) && s.__tvCleanStickyAnchorMs > 0) {
-        return s.__tvCleanStickyAnchorMs;
-      }
-      // Only lock time when user is scrolled back into history (not at realtime latest bar)
+      // Preserve original desired historical anchor if previous switch hit EOD
+      if (s.__tvCleanStickyAnchor) return s.__tvCleanStickyAnchor;
+      // Only lock time when scrolled back into history (not at realtime latest bar)
       if (ts.rightOffset() >= -5) return null;
       const range = ts.visibleBarsStrictRange?.();
       if (range) {
-        const midIdx = Math.round((range.firstBar() + range.lastBar()) / 2);
         const bars = s.bars?.();
-        const item = bars?.search?.(midIdx) || bars?.valueAt?.(midIdx);
-        const sec = Array.isArray(item) ? item[0] : item?.value?.[0];
-        if (Number.isFinite(sec) && sec > 0) return sec * 1000;
+        const getSec = (idx) => {
+          const item = bars?.search?.(idx) || bars?.valueAt?.(idx);
+          return Array.isArray(item) ? item[0] : item?.value?.[0];
+        };
+        const fromSec = getSec(range.firstBar());
+        const toSec = getSec(range.lastBar());
+        if (Number.isFinite(fromSec) && Number.isFinite(toSec) && fromSec > 0 && toSec >= fromSec) {
+          return {
+            fromMs: fromSec * 1000,
+            toMs: toSec * 1000,
+            centerMs: Math.round(((fromSec + toSec) / 2) * 1000),
+          };
+        }
       }
       const vr = window.TradingViewApi?.activeChart?.()?.getVisibleRange?.();
-      if (vr && Number.isFinite(vr.from) && Number.isFinite(vr.to)) {
-        return Math.round(((vr.from + vr.to) / 2) * 1000);
+      if (vr && Number.isFinite(vr.from) && Number.isFinite(vr.to) && vr.to >= vr.from) {
+        return {
+          fromMs: vr.from * 1000,
+          toMs: vr.to * 1000,
+          centerMs: Math.round(((vr.from + vr.to) / 2) * 1000),
+        };
       }
     } catch {}
     return null;
   };
 
-  const scheduleGoto = (m, s, anchorMs, retryOnIncomplete = true) => {
-    if (!Number.isFinite(anchorMs) || anchorMs <= 0) return;
+  // Use ChartModel.gotoTimeRange(fromMs, toMs) so TradingView issues a direct server-side TimeRange
+  // loadDataTo() request instead of crawling backwards chunk-by-chunk from 2025/2026.
+  const scheduleGoto = (m, s, anchor, targetInterval, keepExactSpan = false) => {
+    if (!anchor || !Number.isFinite(anchor.centerMs) || anchor.centerMs <= 0) return;
     if (s.__tvCleanCancelGoto) s.__tvCleanCancelGoto();
 
     let done = false;
@@ -304,43 +339,51 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     const runGoto = () => {
       cleanup();
       if (s.isStatusError?.() || s.bars?.()?.isEmpty?.()) return;
+
+      let fromMs = anchor.fromMs;
+      let toMs = anchor.toMs;
+      if (!keepExactSpan || !Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs <= fromMs) {
+        const half = computeHalfSpanMs(targetInterval || s.interval?.());
+        fromMs = anchor.centerMs - half;
+        toMs = anchor.centerMs + half;
+      }
+
       s.__tvCleanProgrammaticMove = true;
-      Promise.resolve(
-        m.gotoTime?.(anchorMs, {
-          targetPointAlignment: "center",
-          alignIfTargetPointIsVisible: true,
-          autoscaleAfterScroll: true,
-        })
-      ).then((result) => {
-        if (result && result.eod) {
-          if (retryOnIncomplete && !s.endOfData?.()) {
-            setTimeout(() => scheduleGoto(m, s, anchorMs, false), 400);
-            return;
-          }
-          // Target timeframe/symbol has no data back to anchorMs; keep sticky anchor so switching back restores it
-          s.__tvCleanStickyAnchorMs = anchorMs;
-          const firstSec = s.bars?.()?.first?.()?.value?.[0];
-          const earliest = firstSec ? fmtDate(firstSec * 1000) : "当前最早数据";
-          showToast(\`该周期/标的最早仅至 \${earliest}（已保留 \${fmtDate(anchorMs)} 锚点，切回有数据周期将自动恢复）\`);
+      const promise =
+        typeof m.gotoTimeRange === "function"
+          ? Promise.resolve(m.gotoTimeRange(fromMs, toMs)).catch(() => null)
+          : Promise.resolve(
+              m.gotoTime?.(anchor.centerMs, {
+                targetPointAlignment: "center",
+                alignIfTargetPointIsVisible: true,
+                autoscaleAfterScroll: true,
+              })
+            ).catch(() => null);
+
+      promise.then(() => {
+        const firstSec = s.bars?.()?.first?.()?.value?.[0];
+        const firstMs = Number.isFinite(firstSec) ? firstSec * 1000 : null;
+        if (s.endOfData?.() && firstMs !== null && firstMs > toMs) {
+          s.__tvCleanStickyAnchor = anchor;
+          showToast(\`该周期/标的最早仅至 \${fmtDate(firstMs)}（已保留 \${fmtDate(anchor.centerMs)} 锚点，切回有数据周期将自动恢复）\`);
         } else {
-          // Successfully reached anchorMs
-          s.__tvCleanStickyAnchorMs = null;
+          s.__tvCleanStickyAnchor = null;
         }
       }).finally(() => {
         setTimeout(() => {
           s.__tvCleanProgrammaticMove = false;
           try { s.clearGotoDateResult?.(); } catch {}
-        }, 120);
+        }, 150);
       });
     };
 
-    const onCompleted = () => setTimeout(runGoto, 50);
+    const onCompleted = () => setTimeout(runGoto, 60);
     try { completedEv?.subscribe?.(null, onCompleted, true); } catch {}
-    const timeoutId = setTimeout(runGoto, 3500);
+    const timeoutId = setTimeout(runGoto, 4000);
     s.__tvCleanCancelGoto = cleanup;
   };
 
-  const armSessionGuard = (m, s, prevSession, targetSession, anchorMs, origSetSymbolParams) => {
+  const armSessionGuard = (m, s, prevSession, targetSession, anchor, origSetSymbolParams) => {
     if (s.__tvCleanDisarmSession) s.__tvCleanDisarmSession();
     let settled = false;
     const events = s.dataEvents?.();
@@ -376,7 +419,7 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
         const tLabel = labelMap[targetSession] || targetSession;
         const pLabel = labelMap[prevSession] || prevSession;
         showToast(\`当前历史区间无 \${tLabel} 数据，已自动保持 \${pLabel}\`);
-        if (anchorMs) scheduleGoto(m, s, anchorMs);
+        if (anchor) scheduleGoto(m, s, anchor, s.interval?.(), true);
       } finally {
         setTimeout(() => { s.__tvCleanRevertingSession = false; }, 0);
       }
@@ -391,7 +434,7 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
         revert();
       } else {
         disarm();
-        if (anchorMs) scheduleGoto(m, s, anchorMs);
+        if (anchor) scheduleGoto(m, s, anchor, s.interval?.(), true);
       }
     };
 
@@ -415,16 +458,18 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
       try { cmp = this.compareSymbolParams?.(params); } catch {}
       const m = this.model?.();
       const inReplay = m?.isInReplay?.();
-      const anchorMs = m && !inReplay ? getHistoryAnchorMs(m) : null;
+      const anchor = m && !inReplay ? getHistoryAnchor(m) : null;
       const prevSession = this.sessionId?.();
 
       const res = origSetSymbolParams.call(this, params);
 
       if (m && !inReplay && cmp) {
         if (cmp.sessionChanged && prevSession && params.session && prevSession !== params.session) {
-          armSessionGuard(m, this, prevSession, params.session, anchorMs, origSetSymbolParams);
-        } else if ((cmp.intervalChanged || cmp.symbolChanged) && anchorMs) {
-          scheduleGoto(m, this, anchorMs);
+          armSessionGuard(m, this, prevSession, params.session, anchor, origSetSymbolParams);
+        } else if ((cmp.intervalChanged || cmp.symbolChanged) && anchor) {
+          // Same interval symbol switch preserves exact [fromMs, toMs]; interval switch centers with new span
+          const keepExactSpan = !cmp.intervalChanged;
+          scheduleGoto(m, this, anchor, params.interval || this.interval?.(), keepExactSpan);
         }
       }
       return res;
@@ -439,17 +484,19 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
   if (modelProto && typeof modelProto.switchToRealtime === "function") {
     const origSwitchToRealtime = modelProto.switchToRealtime.__tvCleanOrig || modelProto.switchToRealtime;
     const wrapped = function (...args) {
-      let replayMs = null;
+      let replayAnchor = null;
       try {
         if (this.isInReplay?.()) {
           const lastBar = this._mainSeries?.bars?.()?.last?.();
           const sec = lastBar?.value?.[0];
-          if (Number.isFinite(sec) && sec > 0) replayMs = sec * 1000;
+          if (Number.isFinite(sec) && sec > 0) {
+            replayAnchor = { fromMs: NaN, toMs: NaN, centerMs: sec * 1000 };
+          }
         }
       } catch {}
       const res = origSwitchToRealtime.apply(this, args);
-      if (replayMs && this._mainSeries) {
-        scheduleGoto(this, this._mainSeries, replayMs);
+      if (replayAnchor && this._mainSeries) {
+        scheduleGoto(this, this._mainSeries, replayAnchor, this._mainSeries.interval?.(), false);
       }
       return res;
     };
@@ -458,7 +505,7 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     modelProto.switchToRealtime = wrapped;
   }
 
-  window.__tvCleanTimeLockV2 = true;
+  window.__tvCleanTimeLockV3 = true;
   return "patched-now";
 })()`;
 
