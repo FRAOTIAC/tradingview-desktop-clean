@@ -201,7 +201,7 @@ const DISABLE_ZOOM_ANIMATION_FN = `(() => {
 // and gracefully revert RTH/ETH/24h session switch if historical data is unavailable.
 const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
   if (!location.pathname.startsWith("/chart")) return "skip";
-  if (window.__tvCleanTimeLockV4) return "patched";
+  if (window.__tvCleanTimeLockV5) return "patched";
 
   const cw = window.TradingViewApi?._chartWidgetCollection?.activeChartWidget?.value?.();
   const model = cw?.model?.()?.model?.();
@@ -324,8 +324,19 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     return null;
   };
 
-  // Use ChartModel.gotoTimeRange(fromMs, toMs) so TradingView issues a direct server-side TimeRange
-  // loadDataTo() request instead of crawling backwards chunk-by-chunk from 2025/2026.
+  const computeTargetWindow = (anchor, targetInterval, keepExactSpan) => {
+    let fromMs = anchor.fromMs;
+    let toMs = anchor.toMs;
+    if (!keepExactSpan || !Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs <= fromMs) {
+      const half = computeHalfSpanMs(targetInterval);
+      fromMs = anchor.centerMs - half;
+      toMs = anchor.centerMs + half;
+    }
+    return { fromMs, toMs };
+  };
+
+  // Use _pendingTimeRange on initial modifySeries + ChartModel.gotoTimeRange(fromMs, toMs) on completion,
+  // and guard against TradingView's 2-bar giant-candle zoom when target date precedes earliest available bar.
   const scheduleGoto = (m, s, anchor, targetInterval, keepExactSpan = false) => {
     if (!anchor || !Number.isFinite(anchor.centerMs) || anchor.centerMs <= 0) return;
     if (s.__tvCleanCancelGoto) s.__tvCleanCancelGoto();
@@ -341,19 +352,35 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
       s.__tvCleanCancelGoto = null;
     };
 
+    const fixGiantBarZoomIfEod = (fromMs, toMs) => {
+      const bars = s.bars?.();
+      const firstBar = bars?.first?.();
+      const lastBar = bars?.last?.();
+      const firstMs = Number.isFinite(firstBar?.value?.[0]) ? firstBar.value[0] * 1000 : null;
+      if (firstMs !== null && firstMs > toMs) {
+        const ts = m.timeScale?.();
+        const minIdx = firstBar.index;
+        const maxIdx = lastBar?.index ?? minIdx;
+        if (ts && Number.isFinite(minIdx)) {
+          ts.zoomToBarsRange(minIdx, Math.min(minIdx + 120, maxIdx));
+        }
+        s.__tvCleanStickyAnchor = anchor;
+        showToast(\`该周期/标的最早仅至 \${fmtDate(firstMs)}（已保留 \${fmtDate(anchor.centerMs)} 锚点，切回有数据周期将自动恢复）\`);
+        return true;
+      }
+      return false;
+    };
+
     const runGoto = () => {
       cleanup();
       if (s.isStatusError?.() || s.bars?.()?.isEmpty?.()) return;
 
-      let fromMs = anchor.fromMs;
-      let toMs = anchor.toMs;
-      if (!keepExactSpan || !Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs <= fromMs) {
-        const half = computeHalfSpanMs(targetInterval || s.interval?.());
-        fromMs = anchor.centerMs - half;
-        toMs = anchor.centerMs + half;
-      }
+      const { fromMs, toMs } = computeTargetWindow(anchor, targetInterval || s.interval?.(), keepExactSpan);
 
       s.__tvCleanProgrammaticMove = true;
+      // Clear any stale _lastAppliedGotoTimeRange so gotoTimeRange won't skip loadDataTo
+      if (m._lastAppliedGotoTimeRange) m._lastAppliedGotoTimeRange = null;
+
       const promise =
         typeof m.gotoTimeRange === "function"
           ? Promise.resolve(m.gotoTimeRange(fromMs, toMs)).catch(() => null)
@@ -366,12 +393,7 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
             ).catch(() => null);
 
       promise.then(() => {
-        const firstSec = s.bars?.()?.first?.()?.value?.[0];
-        const firstMs = Number.isFinite(firstSec) ? firstSec * 1000 : null;
-        if (s.endOfData?.() && firstMs !== null && firstMs > toMs) {
-          s.__tvCleanStickyAnchor = anchor;
-          showToast(\`该周期/标的最早仅至 \${fmtDate(firstMs)}（已保留 \${fmtDate(anchor.centerMs)} 锚点，切回有数据周期将自动恢复）\`);
-        } else {
+        if (!fixGiantBarZoomIfEod(fromMs, toMs)) {
           s.__tvCleanStickyAnchor = null;
         }
       }).finally(() => {
@@ -382,9 +404,9 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
       });
     };
 
-    const onCompleted = () => setTimeout(runGoto, 60);
+    const onCompleted = () => setTimeout(runGoto, 80);
     try { completedEv?.subscribe?.(null, onCompleted, true); } catch {}
-    const timeoutId = setTimeout(runGoto, 4000);
+    const timeoutId = setTimeout(runGoto, 4500);
     s.__tvCleanCancelGoto = cleanup;
   };
 
@@ -466,6 +488,17 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
       const anchor = m && !inReplay ? getHistoryAnchor(m) : null;
       const prevSession = this.sessionId?.();
 
+      // Pre-seed _pendingTimeRange so TradingView's very first modifySeries fetches the historical range directly
+      if (m && !inReplay && cmp && anchor && (cmp.intervalChanged || cmp.symbolChanged) && !cmp.sessionChanged) {
+        const keepExactSpan = !cmp.intervalChanged;
+        const { fromMs, toMs } = computeTargetWindow(anchor, params.interval || this.interval?.(), keepExactSpan);
+        this._pendingTimeRange = {
+          type: "time-range",
+          from: Math.floor(fromMs / 1000),
+          to: Math.ceil(toMs / 1000),
+        };
+      }
+
       const res = origSetSymbolParams.call(this, params);
 
       if (m && !inReplay && cmp) {
@@ -510,7 +543,7 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     modelProto.switchToRealtime = wrapped;
   }
 
-  window.__tvCleanTimeLockV4 = true;
+  window.__tvCleanTimeLockV5 = true;
   return "patched-now";
 })()`;
 
