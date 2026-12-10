@@ -201,12 +201,17 @@ const DISABLE_ZOOM_ANIMATION_FN = `(() => {
 // and gracefully revert RTH/ETH/24h session switch if historical data is unavailable.
 const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
   if (!location.pathname.startsWith("/chart")) return "skip";
-  if (window.__tvCleanTimeLockV3) return "patched";
+  if (window.__tvCleanTimeLockV4) return "patched";
 
   const cw = window.TradingViewApi?._chartWidgetCollection?.activeChartWidget?.value?.();
   const model = cw?.model?.()?.model?.();
   const series = model?.mainSeries?.();
   if (!cw || !model || !series) return "pending";
+
+  const isReplayActive = (m) => {
+    const v = m?.isInReplay?.();
+    return typeof v === "boolean" ? v : Boolean(v?.value?.());
+  };
 
   const fmtDate = (ms) => {
     try { return new Date(ms).toISOString().slice(0, 10); } catch { return ""; }
@@ -457,7 +462,7 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
       let cmp = null;
       try { cmp = this.compareSymbolParams?.(params); } catch {}
       const m = this.model?.();
-      const inReplay = m?.isInReplay?.();
+      const inReplay = isReplayActive(m);
       const anchor = m && !inReplay ? getHistoryAnchor(m) : null;
       const prevSession = this.sessionId?.();
 
@@ -486,7 +491,7 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     const wrapped = function (...args) {
       let replayAnchor = null;
       try {
-        if (this.isInReplay?.()) {
+        if (isReplayActive(this)) {
           const lastBar = this._mainSeries?.bars?.()?.last?.();
           const sec = lastBar?.value?.[0];
           if (Number.isFinite(sec) && sec > 0) {
@@ -505,7 +510,7 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     modelProto.switchToRealtime = wrapped;
   }
 
-  window.__tvCleanTimeLockV3 = true;
+  window.__tvCleanTimeLockV4 = true;
   return "patched-now";
 })()`;
 
