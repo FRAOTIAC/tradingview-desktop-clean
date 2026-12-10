@@ -201,7 +201,7 @@ const DISABLE_ZOOM_ANIMATION_FN = `(() => {
 // and gracefully revert RTH/ETH/24h session switch if historical data is unavailable.
 const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
   if (!location.pathname.startsWith("/chart")) return "skip";
-  if (window.__tvCleanTimeLockV5) return "patched";
+  if (window.__tvCleanTimeLockV6) return "patched";
 
   const cw = window.TradingViewApi?._chartWidgetCollection?.activeChartWidget?.value?.();
   const model = cw?.model?.()?.model?.();
@@ -517,24 +517,47 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     seriesProto.setSymbolParams = wrapped;
   }
 
-  // 3: Hook ChartModel.prototype.switchToRealtime (stay at replay bar time when exiting Bar Replay)
+  // 3: Hook ChartModel.prototype.switchToRealtime (pre-seed _pendingTimeRange so replay exit jumps directly on first request)
   const modelProto = Object.getPrototypeOf(model);
   if (modelProto && typeof modelProto.switchToRealtime === "function") {
     const origSwitchToRealtime = modelProto.switchToRealtime.__tvCleanOrig || modelProto.switchToRealtime;
     const wrapped = function (...args) {
       let replayAnchor = null;
+      let keepSpan = false;
       try {
-        if (isReplayActive(this)) {
-          const lastBar = this._mainSeries?.bars?.()?.last?.();
-          const sec = lastBar?.value?.[0];
-          if (Number.isFinite(sec) && sec > 0) {
-            replayAnchor = { fromMs: NaN, toMs: NaN, centerMs: sec * 1000 };
+        if (isReplayActive(this) && this._mainSeries) {
+          const ts = this.timeScale?.();
+          const range = ts?.visibleBarsStrictRange?.();
+          const bars = this._mainSeries.bars?.();
+          const lastSec = bars?.last?.()?.value?.[0];
+          if (range && bars) {
+            const getSec = (idx) => {
+              const item = bars.search?.(idx) || bars.valueAt?.(idx);
+              return Array.isArray(item) ? item[0] : item?.value?.[0];
+            };
+            const fSec = getSec(range.firstBar());
+            const tSec = getSec(range.lastBar());
+            if (Number.isFinite(fSec) && Number.isFinite(tSec) && fSec > 0 && tSec >= fSec) {
+              replayAnchor = { fromMs: fSec * 1000, toMs: tSec * 1000, centerMs: Math.round(((fSec + tSec) / 2) * 1000) };
+              keepSpan = true;
+            }
+          }
+          if (!replayAnchor && Number.isFinite(lastSec) && lastSec > 0) {
+            replayAnchor = { fromMs: NaN, toMs: NaN, centerMs: lastSec * 1000 };
+          }
+          if (replayAnchor) {
+            const { fromMs, toMs } = computeTargetWindow(replayAnchor, this._mainSeries.interval?.(), keepSpan);
+            this._mainSeries._pendingTimeRange = {
+              type: "time-range",
+              from: Math.floor(fromMs / 1000),
+              to: Math.ceil(toMs / 1000),
+            };
           }
         }
       } catch {}
       const res = origSwitchToRealtime.apply(this, args);
       if (replayAnchor && this._mainSeries) {
-        scheduleGoto(this, this._mainSeries, replayAnchor, this._mainSeries.interval?.(), false);
+        scheduleGoto(this, this._mainSeries, replayAnchor, this._mainSeries.interval?.(), keepSpan);
       }
       return res;
     };
@@ -543,7 +566,7 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     modelProto.switchToRealtime = wrapped;
   }
 
-  window.__tvCleanTimeLockV5 = true;
+  window.__tvCleanTimeLockV6 = true;
   return "patched-now";
 })()`;
 
