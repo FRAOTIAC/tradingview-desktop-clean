@@ -785,7 +785,7 @@ const SESSION_BUTTON_DWM_FN = `(() => {
 // and replace the bottom-center "Chart image copied" toast with a tiny bottom-right checkmark.
 const CLEAN_SNAPSHOT_FN = `(() => {
   if (!location.pathname.startsWith("/chart")) return "skip";
-  if (window.__tvCleanSnapshotV1) return "patched";
+  if (window.__tvCleanSnapshotV2) return "patched";
 
   const col = window.TradingViewApi?._chartWidgetCollection;
   if (!col) return "pending";
@@ -827,13 +827,19 @@ const CLEAN_SNAPSHOT_FN = `(() => {
 
   const formatChartDateLabel = () => {
     try {
-      const vr = window.TradingViewApi?.activeChart?.()?.getVisibleRange?.();
+      const api = window.TradingViewApi;
+      const vr = api?.activeChart?.()?.getVisibleRange?.();
       if (!vr || !Number.isFinite(vr.from) || !Number.isFinite(vr.to)) return "";
+      const s = col.activeChartWidget?.value?.()?.model?.()?.model?.()?.mainSeries?.();
+      const firstBarSec = s?.bars?.()?.first?.()?.value?.[0];
+      const lastBarSec = s?.bars?.()?.last?.()?.value?.[0];
+      const fromSec = Number.isFinite(firstBarSec) ? Math.max(vr.from, firstBarSec) : vr.from;
+      const toSec = Number.isFinite(lastBarSec) ? Math.min(vr.to, lastBarSec) : vr.to;
       const fmt = (sec) => new Date(sec * 1000).toISOString().slice(0, 10);
-      const fromStr = fmt(vr.from);
-      const toStr = fmt(vr.to);
+      const fromStr = fmt(fromSec);
+      const toStr = fmt(Math.max(fromSec, toSec));
       if (fromStr === toStr) {
-        const wk = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][new Date(vr.to * 1000).getUTCDay()];
+        const wk = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][new Date(toSec * 1000).getUTCDay()];
         return wk + " " + toStr;
       }
       return fromStr + " ~ " + toStr;
@@ -904,24 +910,43 @@ const CLEAN_SNAPSHOT_FN = `(() => {
     colProto.clientSnapshot = wrappedSnap;
   }
 
-  // Intercept bottom-center "Chart image copied to clipboard" snackbar and show subtle bottom-right checkmark
-  const COPY_TOAST_RE = /chart image copied|image copied|copied to clipboard/i;
-  const snackbar = document.getElementById("snackbar-container");
-  if (snackbar && !snackbar.__tvCleanObserved) {
-    snackbar.__tvCleanObserved = true;
-    const hideCopyToasts = () => {
-      for (const child of Array.from(snackbar.children)) {
-        if (COPY_TOAST_RE.test(child.textContent || "")) {
-          child.style.display = "none";
-          showCornerCheck();
+  // Intercept "Chart image copied to clipboard" toast anywhere in document.body (portal/overlap-manager/snackbar)
+  const COPY_TOAST_RE = /chart image copied|image copied to clipboard/i;
+  if (!window.__tvCleanCopyToastObs) {
+    const hideCopyNode = (node) => {
+      if (!node || node.nodeType !== 1) return;
+      const txt = node.textContent || "";
+      if (!COPY_TOAST_RE.test(txt)) return;
+      // Find the closest toast/popup wrapper rather than hiding body or a huge container
+      const target =
+        node.closest?.('[role="alert"], [role="status"], [class*="toast"], [class*="snackbar"], [class*="notification"], [class*="popup"], [class*="notice"]') ||
+        (node.getBoundingClientRect?.().height < 120 ? node : null);
+      if (target && target !== document.body && target.id !== "overlap-manager-root") {
+        target.style.setProperty("display", "none", "important");
+        showCornerCheck();
+      } else {
+        for (const el of node.querySelectorAll?.('div, span, section') || []) {
+          if (COPY_TOAST_RE.test(el.textContent || "") && el.getBoundingClientRect().height > 0 && el.getBoundingClientRect().height < 100 && el.getBoundingClientRect().width < 500) {
+            const box = el.closest?.('[class*="toast"], [class*="snackbar"], [class*="notice"], [class*="wrap"], [class*="container"]') || el;
+            if (box && box !== document.body && box.id !== "overlap-manager-root" && box.getBoundingClientRect().height < 120) {
+              box.style.setProperty("display", "none", "important");
+              showCornerCheck();
+              break;
+            }
+          }
         }
       }
     };
-    hideCopyToasts();
-    new MutationObserver(hideCopyToasts).observe(snackbar, { childList: true, subtree: true });
+
+    window.__tvCleanCopyToastObs = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        for (const n of m.addedNodes) hideCopyNode(n);
+      }
+    });
+    window.__tvCleanCopyToastObs.observe(document.body, { childList: true, subtree: true });
   }
 
-  window.__tvCleanSnapshotV1 = true;
+  window.__tvCleanSnapshotV2 = true;
   return "patched-now";
 })()`;
 
