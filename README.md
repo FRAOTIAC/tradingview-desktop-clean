@@ -10,6 +10,7 @@ A lightweight, zero-dependency launcher for **TradingView Desktop** that cleans 
 - **Auto-dismisses promo popups**: Automatically closes `Go Pro` interstitials and seasonal sale modals/toasts while preserving broker order notifications.
 - **Disables chart zoom & drag animations**: Removes smooth wheel-zoom easing, keyboard zoom transitions, drag/pan inertia fling, scroll-to-realtime glide, and vertical price-scale auto-scale easing for instant, snappy navigation.
 - **Historical time-anchor lock & session controls**: Keeps your chart at the current historical range on the first request when switching timeframes, switching symbols, or exiting Bar Replay (stays at realtime when viewing the latest bar). Preserves your anchor if a symbol/intraday timeframe hits its earliest data limit, keeps the `RTH / ETH / 24h` switcher visible on Daily+ timeframes, and auto-reverts session switches if historical session data is unavailable.
+- **Clean chart snapshots**: Strips the top username/timestamp header and bottom TradingView logo bar from copied/saved snapshots, stamps the chart's visible date range cleanly on the time axis, and replaces the bottom-center copy toast with a subtle bottom-right checkmark.
 - **Survives updates & reloads**: Never touches `/Applications/TradingView.app`. Uses persistent per-tab CDP sessions (survives `Cmd + R` and tab wake) with zero npm dependencies (Node.js built-in `fetch` and `WebSocket`).
 
 ## Quick Start (macOS)
@@ -52,6 +53,7 @@ node tv-clean.mjs --help
 | `--once` | Inject once into all open tabs and exit |
 | `--no-zoom-fix` | Keep TradingView's default smooth zoom & drag animations |
 | `--no-time-lock` | Disable historical time-anchor lock & RTH/ETH/24h error fallback |
+| `--no-clean-snapshot` | Keep TradingView's default snapshot header/footer & copy toast |
 | `--no-popup-dismiss` | Disable automatic closing of Go Pro / sale popups |
 
 ### Windows / Linux

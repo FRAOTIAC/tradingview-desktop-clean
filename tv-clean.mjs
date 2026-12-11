@@ -21,6 +21,7 @@ Options:
   --once               Inject once and exit
   --no-zoom-fix        Keep TradingView's default chart zoom & drag inertia animations
   --no-time-lock       Disable time anchor lock (interval/symbol/replay) & RTH/ETH fallback
+  --no-clean-snapshot  Keep TradingView's default snapshot header/footer & copy toast
   --no-popup-dismiss   Disable automatic dismissal of Go Pro / holiday sale popups
   -h, --help           Show this help message`);
   process.exit(0);
@@ -30,6 +31,7 @@ const attachMode = args.includes("--attach");
 const onceMode = args.includes("--once");
 const disableZoomFix = args.includes("--no-zoom-fix");
 const disableTimeLock = args.includes("--no-time-lock");
+const disableCleanSnapshot = args.includes("--no-clean-snapshot");
 const disablePopupDismiss = args.includes("--no-popup-dismiss");
 const portArg = args.find((a) => a.startsWith("--port="));
 const cssArg = args.find((a) => a.startsWith("--css="));
@@ -779,6 +781,150 @@ const SESSION_BUTTON_DWM_FN = `(() => {
   return "patched-now";
 })()`;
 
+// Clean chart snapshots: strip top/bottom TradingView ad/username bars, draw chart date pill on time axis,
+// and replace the bottom-center "Chart image copied" toast with a tiny bottom-right checkmark.
+const CLEAN_SNAPSHOT_FN = `(() => {
+  if (!location.pathname.startsWith("/chart")) return "skip";
+  if (window.__tvCleanSnapshotV1) return "patched";
+
+  const col = window.TradingViewApi?._chartWidgetCollection;
+  if (!col) return "pending";
+
+  const showCornerCheck = () => {
+    let el = document.getElementById("tv-clean-copy-check");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "tv-clean-copy-check";
+      el.innerHTML = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M3 8.5L6.5 12L13 4.5" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+      Object.assign(el.style, {
+        position: "fixed",
+        right: "10px",
+        bottom: "6px",
+        width: "22px",
+        height: "22px",
+        borderRadius: "999px",
+        background: "#22ab94",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        boxShadow: "0 2px 8px rgba(0, 0, 0, 0.35)",
+        zIndex: "999999",
+        pointerEvents: "none",
+        opacity: "0",
+        transform: "scale(0.85)",
+        transition: "opacity 0.16s ease, transform 0.16s ease",
+      });
+      document.body.appendChild(el);
+    }
+    el.style.opacity = "1";
+    el.style.transform = "scale(1)";
+    clearTimeout(el.__hideTimer);
+    el.__hideTimer = setTimeout(() => {
+      el.style.opacity = "0";
+      el.style.transform = "scale(0.85)";
+    }, 1800);
+  };
+
+  const formatChartDateLabel = () => {
+    try {
+      const vr = window.TradingViewApi?.activeChart?.()?.getVisibleRange?.();
+      if (!vr || !Number.isFinite(vr.from) || !Number.isFinite(vr.to)) return "";
+      const fmt = (sec) => new Date(sec * 1000).toISOString().slice(0, 10);
+      const fromStr = fmt(vr.from);
+      const toStr = fmt(vr.to);
+      if (fromStr === toStr) {
+        const wk = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][new Date(vr.to * 1000).getUTCDay()];
+        return wk + " " + toStr;
+      }
+      return fromStr + " ~ " + toStr;
+    } catch {
+      return "";
+    }
+  };
+
+  const colProto = Object.getPrototypeOf(col);
+  if (colProto && typeof colProto.clientSnapshot === "function") {
+    const origSnap = colProto.clientSnapshot.__tvCleanOrig || colProto.clientSnapshot;
+    const wrappedSnap = async function (opts = {}) {
+      const rawCanvas = await origSnap.call(this, opts);
+      if (!rawCanvas || !rawCanvas.width || !rawCanvas.height) return rawCanvas;
+      try {
+        const dpr = Math.max(1, window.devicePixelRatio || 1);
+        const topCrop = Math.round(28 * dpr);
+        const bottomCrop = Math.round(59 * dpr);
+        const sideCrop = Math.round(10 * dpr);
+        const cropW = rawCanvas.width - sideCrop * 2;
+        const cropH = rawCanvas.height - topCrop - bottomCrop;
+        if (cropW <= 100 || cropH <= 100) return rawCanvas;
+
+        const out = document.createElement("canvas");
+        out.width = cropW;
+        out.height = cropH;
+        const ctx = out.getContext("2d");
+        ctx.drawImage(rawCanvas, sideCrop, topCrop, cropW, cropH, 0, 0, cropW, cropH);
+
+        // Draw chart historical date pill centered on the bottom time axis strip
+        const dateText = formatChartDateLabel();
+        if (dateText) {
+          const isDark = document.documentElement.classList.contains("theme-dark");
+          const fontSize = Math.round(12 * dpr);
+          ctx.font = "500 " + fontSize + "px -apple-system, BlinkMacSystemFont, Trebuchet MS, Roboto, sans-serif";
+          const textW = ctx.measureText(dateText).width;
+          const padX = Math.round(10 * dpr);
+          const pillW = Math.ceil(textW + padX * 2);
+          const pillH = Math.round(22 * dpr);
+          const timeAxisH = Math.round(28 * dpr);
+          const pillX = Math.round((cropW - pillW) / 2);
+          const pillY = cropH - timeAxisH + Math.round((timeAxisH - pillH) / 2);
+          const radius = Math.round(4 * dpr);
+
+          ctx.save();
+          ctx.fillStyle = isDark ? "#363a45" : "#d1d4dc";
+          ctx.beginPath();
+          if (typeof ctx.roundRect === "function") {
+            ctx.roundRect(pillX, pillY, pillW, pillH, radius);
+          } else {
+            ctx.rect(pillX, pillY, pillW, pillH);
+          }
+          ctx.fill();
+
+          ctx.fillStyle = isDark ? "#e6edf3" : "#131722";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(dateText, pillX + pillW / 2, pillY + pillH / 2 + Math.round(0.5 * dpr));
+          ctx.restore();
+        }
+        return out;
+      } catch {
+        return rawCanvas;
+      }
+    };
+    wrappedSnap.__tvCleanOrig = origSnap;
+    wrappedSnap.__tvCleanWrapped = true;
+    colProto.clientSnapshot = wrappedSnap;
+  }
+
+  // Intercept bottom-center "Chart image copied to clipboard" snackbar and show subtle bottom-right checkmark
+  const COPY_TOAST_RE = /chart image copied|image copied|copied to clipboard/i;
+  const snackbar = document.getElementById("snackbar-container");
+  if (snackbar && !snackbar.__tvCleanObserved) {
+    snackbar.__tvCleanObserved = true;
+    const hideCopyToasts = () => {
+      for (const child of Array.from(snackbar.children)) {
+        if (COPY_TOAST_RE.test(child.textContent || "")) {
+          child.style.display = "none";
+          showCornerCheck();
+        }
+      }
+    };
+    hideCopyToasts();
+    new MutationObserver(hideCopyToasts).observe(snackbar, { childList: true, subtree: true });
+  }
+
+  window.__tvCleanSnapshotV1 = true;
+  return "patched-now";
+})()`;
+
 function buildInjectExpr(cssText) {
   return `(() => {
     if (!location.hostname.endsWith("tradingview.com")) return "skip";
@@ -809,6 +955,11 @@ function buildInjectExpr(cssText) {
     const sessBtnStatus = ${SESSION_BUTTON_DWM_FN};
     if (sessBtnStatus === "pending") return "pending";
     if (sessBtnStatus === "patched-now") status = "updated";
+    `}
+    ${disableCleanSnapshot ? "" : `
+    const snapStatus = ${CLEAN_SNAPSHOT_FN};
+    if (snapStatus === "pending") return "pending";
+    if (snapStatus === "patched-now") status = "updated";
     `}
     return status;
   })()`;
