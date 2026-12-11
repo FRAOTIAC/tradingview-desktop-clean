@@ -570,6 +570,215 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
   return "patched-now";
 })()`;
 
+// Show an RTH/ETH/24h session switcher button in the bottom-right toolbar on Daily+ timeframes too
+const SESSION_BUTTON_DWM_FN = `(() => {
+  if (!location.pathname.startsWith("/chart")) return "skip";
+  if (window.__tvCleanSessionBtnV1) return "patched";
+
+  const cw = window.TradingViewApi?._chartWidgetCollection?.activeChartWidget?.value?.();
+  const model = cw?.model?.()?.model?.();
+  const series = model?.mainSeries?.();
+  if (!cw || !model || !series) return "pending";
+
+  const SHORT_LABELS = {
+    regular: "RTH",
+    extended: "ETH",
+    electronic: "ETH",
+    "24h": "24h",
+    "23h": "23h",
+    premarket: "PRE",
+    postmarket: "POST",
+    night: "NIGHT",
+  };
+
+  const ORDER = ["regular", "extended", "24h", "23h", "premarket", "postmarket", "night"];
+
+  const getActiveSeries = () =>
+    window.TradingViewApi?._chartWidgetCollection?.activeChartWidget?.value?.()?.model?.()?.model?.()?.mainSeries?.();
+
+  const closeMenu = () => {
+    const old = document.getElementById("tv-clean-session-menu");
+    if (old) old.remove();
+  };
+
+  const openMenu = (anchorBtn, s) => {
+    if (document.getElementById("tv-clean-session-menu")) {
+      closeMenu();
+      return;
+    }
+    const subs = (s.symbolInfo?.()?.subsessions || []).slice();
+    if (subs.length < 2) return;
+    subs.sort((a, b) => {
+      const ia = ORDER.indexOf(a.id);
+      const ib = ORDER.indexOf(b.id);
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    });
+
+    const cur = s.sessionId?.();
+    const menu = document.createElement("div");
+    menu.id = "tv-clean-session-menu";
+    const r = anchorBtn.getBoundingClientRect();
+    Object.assign(menu.style, {
+      position: "fixed",
+      bottom: Math.round(window.innerHeight - r.top + 6) + "px",
+      right: Math.max(8, Math.round(window.innerWidth - r.right)) + "px",
+      zIndex: "999999",
+      minWidth: "180px",
+      background: "#1e222d",
+      color: "#d1d4dc",
+      border: "1px solid #363a45",
+      borderRadius: "6px",
+      padding: "4px 0",
+      boxShadow: "0 8px 24px rgba(0,0,0,0.45)",
+      fontSize: "13px",
+      fontFamily: "-apple-system, BlinkMacSystemFont, Trebuchet MS, Roboto, sans-serif",
+    });
+
+    for (const sub of subs) {
+      const item = document.createElement("div");
+      const active = sub.id === cur;
+      Object.assign(item.style, {
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: "12px",
+        padding: "7px 12px",
+        cursor: "pointer",
+        background: active ? "rgba(41, 98, 255, 0.18)" : "transparent",
+        color: active ? "#5b9cf6" : "#d1d4dc",
+      });
+      item.addEventListener("mouseenter", () => {
+        if (!active) item.style.background = "#2a2e39";
+      });
+      item.addEventListener("mouseleave", () => {
+        item.style.background = active ? "rgba(41, 98, 255, 0.18)" : "transparent";
+      });
+      const label = document.createElement("span");
+      label.textContent = sub.description || sub.id;
+      const badge = document.createElement("span");
+      badge.textContent = SHORT_LABELS[sub.id] || sub.id;
+      badge.style.opacity = "0.7";
+      badge.style.fontSize = "11px";
+      item.append(label, badge);
+      item.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        closeMenu();
+        try {
+          const proxy = s.sessionIdProxyProperty?.();
+          if (proxy && typeof proxy.setValue === "function") {
+            proxy.setValue(sub.id);
+          } else {
+            s.setSymbolParams?.({ session: sub.id });
+          }
+        } catch {}
+        syncButton();
+      });
+      menu.appendChild(item);
+    }
+
+    document.body.appendChild(menu);
+    setTimeout(() => {
+      const onDocClick = (e) => {
+        if (!menu.contains(e.target) && e.target !== anchorBtn) {
+          closeMenu();
+          document.removeEventListener("mousedown", onDocClick, true);
+        }
+      };
+      document.addEventListener("mousedown", onDocClick, true);
+    }, 0);
+  };
+
+  const syncButton = () => {
+    const s = getActiveSeries();
+    const tzBtn = document.querySelector('[data-name="time-zone-menu"]');
+    const container = tzBtn?.parentElement;
+    let btn = document.getElementById("tv-clean-session-btn");
+    let sep = document.getElementById("tv-clean-session-sep");
+
+    if (!s || !tzBtn || !container) {
+      btn?.remove();
+      sep?.remove();
+      return;
+    }
+
+    const isDwm = Boolean(s.isDWM?.());
+    const subs = s.symbolInfo?.()?.subsessions || [];
+    // Check if TradingView already renders a native session button in this container
+    const hasNative = Array.from(container.children).some(
+      (el) =>
+        el.id !== "tv-clean-session-btn" &&
+        el.tagName === "BUTTON" &&
+        (/session/i.test(el.getAttribute("data-name") || "") ||
+          /^(RTH|ETH|24H|EXT)$/i.test((el.innerText || "").trim()))
+    );
+
+    if (!isDwm || subs.length < 2 || hasNative) {
+      btn?.remove();
+      sep?.remove();
+      closeMenu();
+      return;
+    }
+
+    if (!sep) {
+      sep = document.createElement("div");
+      sep.id = "tv-clean-session-sep";
+      Object.assign(sep.style, {
+        width: "1px",
+        height: "18px",
+        background: "currentColor",
+        opacity: "0.22",
+        margin: "0 2px",
+        alignSelf: "center",
+        flexShrink: "0",
+      });
+    }
+
+    if (!btn) {
+      btn = document.createElement("button");
+      btn.id = "tv-clean-session-btn";
+      btn.type = "button";
+      btn.title = "Session (RTH / ETH / 24h)";
+      Object.assign(btn.style, {
+        background: "transparent",
+        border: "none",
+        color: "inherit",
+        cursor: "pointer",
+        fontSize: "13px",
+        lineHeight: "28px",
+        height: "28px",
+        padding: "0 8px",
+        borderRadius: "4px",
+        fontFamily: "inherit",
+        whiteSpace: "nowrap",
+      });
+      btn.addEventListener("mouseenter", () => { btn.style.background = "rgba(128,128,128,0.16)"; });
+      btn.addEventListener("mouseleave", () => { btn.style.background = "transparent"; });
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const curSeries = getActiveSeries();
+        if (curSeries) openMenu(btn, curSeries);
+      });
+    }
+
+    const sid = s.sessionId?.() || "regular";
+    btn.textContent = SHORT_LABELS[sid] || sid;
+
+    if (sep.parentElement !== container || btn.parentElement !== container) {
+      tzBtn.insertAdjacentElement("afterend", sep);
+      sep.insertAdjacentElement("afterend", btn);
+    }
+  };
+
+  syncButton();
+  try { series.sessionIdChanged?.()?.subscribe?.(null, syncButton); } catch {}
+  try { series.onIntervalChanged?.()?.subscribe?.(null, () => setTimeout(syncButton, 120)); } catch {}
+  try { series.symbolResolved?.()?.subscribe?.(null, () => setTimeout(syncButton, 120)); } catch {}
+  setInterval(syncButton, 1500);
+
+  window.__tvCleanSessionBtnV1 = true;
+  return "patched-now";
+})()`;
+
 function buildInjectExpr(cssText) {
   return `(() => {
     if (!location.hostname.endsWith("tradingview.com")) return "skip";
@@ -597,6 +806,9 @@ function buildInjectExpr(cssText) {
     const lockStatus = ${TIME_LOCK_AND_SESSION_GUARD_FN};
     if (lockStatus === "pending") return "pending";
     if (lockStatus === "patched-now") status = "updated";
+    const sessBtnStatus = ${SESSION_BUTTON_DWM_FN};
+    if (sessBtnStatus === "pending") return "pending";
+    if (sessBtnStatus === "patched-now") status = "updated";
     `}
     return status;
   })()`;
