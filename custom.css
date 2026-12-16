@@ -15,10 +15,13 @@ div:has(> button[data-qa-id*="upgrade-button"]) {
   display: none !important;
 }
 
-/* 3. Promo / offer toast popups (preserves broker order notifications) */
-/* 3. 推广/优惠类弹窗（保留券商订单通知 toast-group-expand-button-orders） */
+/* 3. Promo / offer / coupon toast popups (preserves broker orders & price alerts) */
+/* 3. 推广/优惠/折扣券类弹窗（保留券商订单与价格告警通知） */
 [class*="toastGroup-"]:has([data-name*="promo"]),
-[class*="toastGroup-"]:has([data-name*="offer"]) {
+[class*="toastGroup-"]:has([data-name*="offer"]),
+[class*="toastGroup-"]:has([data-name*="coupon"]),
+[class*="toastGroup-"]:has([data-name*="sale"]),
+[class*="toastGroup-"]:has([data-name*="discount"]) {
   display: none !important;
 }
 

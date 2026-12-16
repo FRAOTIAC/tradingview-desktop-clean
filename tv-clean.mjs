@@ -64,8 +64,8 @@ function readCss() {
 
 // Page-side popup auto-dismisser (inspired by GreasyFork #519311, zero external deps)
 const DISMISS_POPUPS_FN = `(() => {
-  if (window.__tvCleanObserver) return;
-  const SALE_RE = /black friday|cyber monday|easter sale|independence day sale|flash sale|valentine.{0,3}s day sale|end of summer sale|^the leap(\\W|$)/i;
+  if (window.__tvCleanObserverV2) return;
+  const SALE_RE = /black friday|cyber monday|festive sale|holiday sale|christmas sale|new year sale|easter sale|independence day sale|flash sale|valentine.{0,3}s day sale|end of summer sale|spring sale|summer sale|winter sale|autumn sale|special offer|limited[- ]time offer|save up to \\d+%|explore offers|^the leap(\\W|$)/i;
   const DECLINE_RE = /decline offer|no,? thanks|maybe later|not now/i;
 
   const closeModal = (modal) => {
@@ -77,6 +77,15 @@ const DISMISS_POPUPS_FN = `(() => {
     const closeBtn = modal.querySelector('button[class*="closeButton-"], button[aria-label="Close"], button[class*="close-"], div.tv-dialog__close');
     if (closeBtn) { closeBtn.click(); return true; }
     return false;
+  };
+
+  const closeToastGroup = (popup) => {
+    if (!popup) return;
+    const btn =
+      popup.querySelector('div[class*="closeButton-"] > button, button[aria-label="Close"]') ||
+      Array.from(popup.querySelectorAll('button')).find((b) => /^close$/i.test((b.textContent || "").trim())) ||
+      popup.querySelector('button[data-name*="toast-group-close-button-"]');
+    if (btn) btn.click();
   };
 
   const scan = () => {
@@ -92,22 +101,25 @@ const DISMISS_POPUPS_FN = `(() => {
         closeModal(modal);
       }
     }
-    for (const title of document.querySelectorAll('div[class*="header-"] > p[class*="title-"]')) {
-      if (SALE_RE.test(title.textContent || "")) {
-        const popup = title.closest('div[class*="toastGroup-"]');
-        const btn = popup?.querySelector('div[class*="closeButton-"] > button, button[aria-label="Close"]');
-        if (btn) btn.click();
+    // Generic promo / coupon / sale toast groups (strictly skips broker orders & price alerts)
+    for (const group of document.querySelectorAll('div[class*="toastGroup-"]')) {
+      if (group.querySelector('[data-name$="-orders"], [data-name$="-alerts"]')) continue;
+      const isPromoGroup = Boolean(
+        group.querySelector('[data-name*="promo"], [data-name*="offer"], [data-name*="coupon"], [data-name*="sale"], [data-name*="discount"]')
+      );
+      if (isPromoGroup || SALE_RE.test(group.textContent || "")) {
+        closeToastGroup(group);
       }
     }
   };
 
   scan();
   let timer = null;
-  window.__tvCleanObserver = new MutationObserver(() => {
+  window.__tvCleanObserverV2 = new MutationObserver(() => {
     if (timer) return;
     timer = setTimeout(() => { timer = null; scan(); }, 250);
   });
-  window.__tvCleanObserver.observe(document.documentElement, { childList: true, subtree: true });
+  window.__tvCleanObserverV2.observe(document.documentElement, { childList: true, subtree: true });
 })()`;
 
 // Disable chart wheel-zoom, keyboard-zoom, drag/pan inertia fling, scroll-to-realtime, and price auto-scale easing.
