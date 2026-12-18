@@ -15,9 +15,11 @@ div:has(> button[data-qa-id*="upgrade-button"]) {
   display: none !important;
 }
 
-/* Collapse leftover min-width gap when data-mode badge is hidden (e.g., OTC / delayed symbols) */
-[class*="statusesWrapper-"]:has([data-qa-id="legend-source-item-status-data-mode"]),
-[class*="statusesWrapper-"]:has([data-qa-id="legend-source-item-status-data-mode"]) [data-role="statuses-pill"] {
+/* Collapse leftover min-width/flex gap on statuses wrappers when data-mode badge is hidden */
+[class*="statusesWrapper"]:has([data-qa-id="legend-source-item-status-data-mode"]),
+[class*="statusesWrapper"]:has([data-qa-id="legend-source-item-status-data-mode"]) > div,
+[class*="statusesWrapper"]:has([data-qa-id="legend-source-item-status-data-mode"]) [data-role="statuses-pill"],
+[class*="statusesWrapper"]:has([data-qa-id="legend-source-item-status-data-mode"]) [data-qa-id="legend-source-item-status"] {
   --legend-statuses-min-width: 0px !important;
   min-width: 0 !important;
   width: auto !important;
