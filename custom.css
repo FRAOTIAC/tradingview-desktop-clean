@@ -15,6 +15,15 @@ div:has(> button[data-qa-id*="upgrade-button"]) {
   display: none !important;
 }
 
+/* Collapse leftover min-width gap when data-mode badge is hidden (e.g., OTC / delayed symbols) */
+[class*="statusesWrapper-"]:has([data-qa-id="legend-source-item-status-data-mode"]),
+[class*="statusesWrapper-"]:has([data-qa-id="legend-source-item-status-data-mode"]) [data-role="statuses-pill"] {
+  --legend-statuses-min-width: 0px !important;
+  min-width: 0 !important;
+  width: auto !important;
+  flex: 0 0 auto !important;
+}
+
 /* 3. Promo / offer / coupon toast popups (preserves broker orders & price alerts) */
 /* 3. 推广/优惠/折扣券类弹窗（保留券商订单与价格告警通知） */
 [class*="toastGroup-"]:has([data-name*="promo"]),
