@@ -1013,6 +1013,7 @@ class TabSession {
     this.reqId = 1;
     this.pending = new Map();
     this.retryTimer = null;
+    this.complete = false;
     this.closed = false;
   }
 
@@ -1038,6 +1039,7 @@ class TabSession {
         msg.method === "Page.loadEventFired" ||
         msg.method === "Page.navigatedWithinDocument"
       ) {
+        this.complete = false;
         this.applyWithRetry(0);
       }
     });
@@ -1081,13 +1083,21 @@ class TabSession {
     }
     try {
       const status = await this.applyOnce();
-      if ((status === "loading" || status === "pending") && attempt < 40) {
-        this.retryTimer = setTimeout(() => this.applyWithRetry(attempt + 1), 600);
-      } else if (status === "updated") {
-        console.log(`[tv-clean] Updated tab ${this.id.slice(0, 8)}`);
+      if (status === "loading" || status === "pending") {
+        this.complete = false;
+        if (attempt < 15) {
+          this.retryTimer = setTimeout(() => this.applyWithRetry(attempt + 1), 600);
+        }
+        // Beyond 15 fast retries, syncTargets() keeps checking every POLL_MS until the background tab wakes up
+      } else if (status === "updated" || status === "unchanged" || status === "skip") {
+        this.complete = true;
+        if (status === "updated") {
+          console.log(`[tv-clean] Updated tab ${this.id.slice(0, 8)}`);
+        }
       }
       return status;
     } catch {
+      this.complete = false;
       if (attempt < 5 && !this.closed) {
         this.retryTimer = setTimeout(() => this.applyWithRetry(attempt + 1), 800);
       }
@@ -1210,7 +1220,14 @@ async function main() {
     }
 
     for (const page of pages) {
-      if (sessions.has(page.id)) continue;
+      const existing = sessions.get(page.id);
+      if (existing) {
+        // Keep retrying background/lazy tabs once they wake up and finish mounting TradingViewApi
+        if (!existing.complete && !existing.retryTimer) {
+          existing.applyWithRetry(0);
+        }
+        continue;
+      }
       const session = new TabSession(page, getCss, (id) => sessions.delete(id));
       sessions.set(page.id, session);
       try {
@@ -1233,6 +1250,7 @@ async function main() {
         cachedCss = next;
         console.log("[tv-clean] custom.css changed, pushing to all open tabs...");
         for (const session of sessions.values()) {
+          session.complete = false;
           session.applyWithRetry(0);
         }
       }, 150);
