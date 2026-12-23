@@ -216,7 +216,7 @@ const DISABLE_ZOOM_ANIMATION_FN = `(() => {
 // never clobber user zoom intent, plus graceful RTH/ETH/24h session fallback.
 const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
   if (!location.pathname.startsWith("/chart")) return "skip";
-  if (window.__tvCleanTimeLockV7) return "patched";
+  if (window.__tvCleanTimeLockV8) return "patched";
 
   const cw = window.TradingViewApi?._chartWidgetCollection?.activeChartWidget?.value?.();
   const undoModel = cw?.model?.();
@@ -382,8 +382,16 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     return m.__tvCleanBoxes;
   };
 
-  // Ported from untilt boxReadWindow: estimate natural-time read window using trading-day ratio + 4d holiday buffer
-  const boxReadWindow = (boxes, targetIv) => {
+  const getPlotCapacity = (m) => {
+    const ts = m?.timeScale?.();
+    const w = ts?.width?.() || 1200;
+    const minSpacing = Math.max(ts?.minBarSpacing?.() || 0.5, 1.2);
+    return Math.max(50, Math.floor(w / minSpacing));
+  };
+
+  // Ported from untilt boxReadWindow: request enough range for either boxes.current or outer remembered box,
+  // capped only by actual chart plot capacity so any window that fits on screen is preserved intact.
+  const boxReadWindow = (boxes, targetIv, m) => {
     const tIv = String(targetIv || boxes.interval);
     if (tIv === boxes.interval) return boxes.current;
     const cur = boxes.current;
@@ -391,49 +399,85 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     const outer = coarser ? boxes.zoom?.[tIv] : null;
     const center = midpoint(cur);
     const dpb = daysPerBar(tIv);
+    const capacity = getPlotCapacity(m);
     const requested = Math.max(cur.toMs - cur.fromMs, outer ? outer.toMs - outer.fromMs : 0) / 2;
     const minHalf = 10 * dpb * 1.5 * DAY_MS;
-    const maxHalf = 220 * dpb * 1.5 * DAY_MS;
+    const maxHalf = (capacity / 2) * dpb * 1.6 * DAY_MS;
     const half = Math.max(minHalf, Math.min(requested, maxHalf)) + 4 * DAY_MS;
     return { fromMs: Math.floor(center - half), toMs: Math.ceil(center + half) };
   };
 
-  // Ported from untilt targetBox: preserve concentric remembered zoom per interval when switching coarse <-> fine
-  const resolveTargetWindow = (boxes, targetIv, s, isIntervalSwitch) => {
+  // Ported from untilt targetBox + projectBox:
+  // ALWAYS preserve boxes.current [fromMs, toMs] unchanged whenever the target interval's bar count fits in [5, capacity].
+  // Only expand (via remembered coarser zoom shifted to midpoint) when < 5 bars,
+  // and only shrink symmetrically around midpoint when > plot capacity.
+  const resolveTargetWindow = (boxes, targetIv, m, s, isIntervalSwitch) => {
     const tIv = String(targetIv || boxes.interval);
     const cur = boxes.current;
     if (!isIntervalSwitch) return cur;
 
-    const remembered = boxes.zoom?.[tIv];
-    const coarser = parseIntervalSec(tIv) > parseIntervalSec(boxes.interval);
+    const capacity = getPlotCapacity(m);
+    const MIN_BARS = 5;
 
-    if (coarser && remembered) {
-      // Count how many bars in target series fall inside cur; if < 5 bars, shift remembered outer box to cur midpoint
-      const bars = s.bars?.();
-      let count = 0;
-      if (bars && typeof bars.size === "function" && bars.size() > 0) {
+    // Measure actual bar count inside [cur.fromMs, cur.toMs] from loaded bars (fallback to trading-day estimate)
+    const bars = s.bars?.();
+    let count = null;
+    let firstSec = null;
+    let lastSec = null;
+    if (bars && typeof bars.size === "function" && bars.size() > 0) {
+      const first = bars.first?.();
+      const last = bars.last?.();
+      firstSec = first?.value?.[0];
+      lastSec = last?.value?.[0];
+      if (Number.isFinite(firstSec) && Number.isFinite(lastSec) && lastSec > firstSec) {
         const fSec = cur.fromMs / 1000;
         const tSec = cur.toMs / 1000;
-        const first = bars.first?.();
-        const last = bars.last?.();
-        if (first && last) {
-          const total = last.index - first.index + 1;
-          const totalSec = Math.max(1, (last.value?.[0] || 0) - (first.value?.[0] || 0));
-          count = Math.round(((tSec - fSec) / totalSec) * total);
+        // Count exact bars via index lookup when range overlaps loaded bars
+        if (tSec >= firstSec && fSec <= lastSec) {
+          const ts = m.timeScale?.();
+          const tm = ts?.tickMarks?.();
+          if (tm && typeof tm.nearestIndex === "function") {
+            const iFrom = tm.nearestIndex(cur.fromMs);
+            const iTo = tm.nearestIndex(cur.toMs);
+            if (Number.isFinite(iFrom) && Number.isFinite(iTo)) {
+              count = Math.max(0, Math.floor(iTo) - Math.ceil(iFrom) + 1);
+            }
+          }
+          if (count === null) {
+            const total = last.index - first.index + 1;
+            count = Math.round(((Math.min(tSec, lastSec) - Math.max(fSec, firstSec)) / (lastSec - firstSec)) * total);
+          }
         }
       }
-      if (count >= 5) return cur;
-      const shift = midpoint(cur) - midpoint(remembered);
-      return { fromMs: remembered.fromMs + shift, toMs: remembered.toMs + shift };
+    }
+    if (count === null) {
+      const spanDays = (cur.toMs - cur.fromMs) / DAY_MS;
+      count = Math.round(spanDays / Math.max(1e-6, daysPerBar(tIv)));
     }
 
-    if (!coarser && remembered) {
-      // Fine switch with previously remembered fine zoom: keep user's fine span centered on cur midpoint
-      const shift = midpoint(cur) - midpoint(remembered);
-      return { fromMs: remembered.fromMs + shift, toMs: remembered.toMs + shift };
+    // 1. Fits within [5, capacity] -> preserve exact date window unchanged!
+    if (count >= MIN_BARS && count <= capacity) {
+      return cur;
     }
 
-    return boxReadWindow(boxes, tIv);
+    // 2. Too few bars (< 5, e.g. fine -> coarse) -> use remembered coarser box shifted to cur midpoint, or expand to ~20 bars
+    if (count < MIN_BARS) {
+      const coarser = parseIntervalSec(tIv) > parseIntervalSec(boxes.interval);
+      const remembered = coarser ? boxes.zoom?.[tIv] : null;
+      if (remembered) {
+        const shift = midpoint(cur) - midpoint(remembered);
+        return { fromMs: remembered.fromMs + shift, toMs: remembered.toMs + shift };
+      }
+      const center = midpoint(cur);
+      const half = 12 * daysPerBar(tIv) * 1.4 * DAY_MS;
+      return { fromMs: Math.floor(center - half), toMs: Math.ceil(center + half) };
+    }
+
+    // 3. Too many bars (> capacity, e.g. 1D multi-year -> 5m) -> shrink symmetrically around cur midpoint to fit capacity
+    const center = midpoint(cur);
+    const ratio = capacity / Math.max(capacity + 1, count);
+    const half = ((cur.toMs - cur.fromMs) / 2) * ratio;
+    return { fromMs: Math.floor(center - half), toMs: Math.ceil(center + half) };
   };
 
   const scheduleGoto = (m, s, boxes, targetInterval, isIntervalSwitch) => {
@@ -488,7 +532,7 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
       if (s.isStatusError?.() || s.bars?.()?.isEmpty?.()) return;
 
       const tIv = String(targetInterval || s.interval?.() || boxes.interval);
-      const { fromMs, toMs } = resolveTargetWindow(boxes, tIv, s, isIntervalSwitch);
+      const { fromMs, toMs } = resolveTargetWindow(boxes, tIv, m, s, isIntervalSwitch);
 
       s.__tvCleanProgrammaticMove = true;
       if (m._lastAppliedGotoTimeRange) m._lastAppliedGotoTimeRange = null;
@@ -606,7 +650,7 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
       if (m && !inReplay && cmp && boxes && (cmp.intervalChanged || cmp.symbolChanged) && !cmp.sessionChanged) {
         const targetIv = params.interval || this.interval?.();
         const { fromMs, toMs } = cmp.intervalChanged
-          ? boxReadWindow(boxes, targetIv)
+          ? boxReadWindow(boxes, targetIv, m)
           : boxes.current;
         this._pendingTimeRange = {
           type: "time-range",
@@ -672,7 +716,7 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     modelProto.switchToRealtime = wrapped;
   }
 
-  window.__tvCleanTimeLockV7 = true;
+  window.__tvCleanTimeLockV8 = true;
   return "patched-now";
 })()`;
 
