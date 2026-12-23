@@ -216,13 +216,16 @@ const DISABLE_ZOOM_ANIMATION_FN = `(() => {
 // never clobber user zoom intent, plus graceful RTH/ETH/24h session fallback.
 const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
   if (!location.pathname.startsWith("/chart")) return "skip";
-  if (window.__tvCleanTimeLockV10) return "patched";
+  if (window.__tvCleanTimeLockV11) return "patched";
 
   const cw = window.TradingViewApi?._chartWidgetCollection?.activeChartWidget?.value?.();
   const undoModel = cw?.model?.();
   const model = undoModel?.model?.();
   const series = model?.mainSeries?.();
   if (!cw || !undoModel || !model || !series) return "pending";
+
+  // Wipe any stale future-timestamp boxes left over from earlier versions
+  if (model.__tvCleanBoxes) model.__tvCleanBoxes = null;
 
   const DAY_MS = 86400e3;
 
@@ -295,22 +298,32 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
       const ts = m.timeScale?.();
       const s = m.mainSeries?.();
       if (!ts || !s) return null;
+      const bars = s.bars?.();
+      const lastRealSec = bars?.last?.()?.value?.[0];
+      const maxAllowedSec = Math.min(
+        Math.floor(Date.now() / 1000),
+        Number.isFinite(lastRealSec) && lastRealSec > 0 ? lastRealSec : Math.floor(Date.now() / 1000)
+      );
       const range = ts.visibleBarsStrictRange?.();
-      if (range) {
-        const bars = s.bars?.();
+      if (range && bars) {
         const getSec = (idx) => {
-          const item = bars?.search?.(idx) || bars?.valueAt?.(idx);
+          const item = bars.search?.(idx) || bars.valueAt?.(idx);
           return Array.isArray(item) ? item[0] : item?.value?.[0];
         };
         const fromSec = getSec(range.firstBar());
-        const toSec = getSec(range.lastBar());
+        const rawToSec = getSec(range.lastBar());
+        const toSec = Number.isFinite(rawToSec) ? Math.min(rawToSec, maxAllowedSec) : maxAllowedSec;
         if (Number.isFinite(fromSec) && Number.isFinite(toSec) && fromSec > 0 && toSec > fromSec) {
           return { fromMs: fromSec * 1000, toMs: toSec * 1000 };
         }
       }
       const vr = window.TradingViewApi?.activeChart?.()?.getVisibleRange?.();
-      if (vr && Number.isFinite(vr.from) && Number.isFinite(vr.to) && vr.to > vr.from) {
-        return { fromMs: vr.from * 1000, toMs: vr.to * 1000 };
+      if (vr && Number.isFinite(vr.from) && Number.isFinite(vr.to)) {
+        const fromSec = Math.min(vr.from, maxAllowedSec);
+        const toSec = Math.min(vr.to, maxAllowedSec);
+        if (fromSec > 0 && toSec > fromSec) {
+          return { fromMs: fromSec * 1000, toMs: toSec * 1000 };
+        }
       }
     } catch {}
     return null;
@@ -417,7 +430,10 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     const minHalf = 10 * dpb * 1.5 * DAY_MS;
     const maxHalf = (capacity / 2) * dpb * 1.6 * DAY_MS;
     const half = Math.max(minHalf, Math.min(requested, maxHalf)) + 4 * DAY_MS;
-    return { fromMs: Math.floor(center - half), toMs: Math.ceil(center + half) };
+    const nowMs = Date.now();
+    const toMs = Math.min(Math.ceil(center + half), nowMs);
+    const fromMs = Math.min(Math.floor(center - half), toMs - DAY_MS);
+    return { fromMs, toMs };
   };
 
   // Ported from untilt targetBox + projectBox:
@@ -500,13 +516,11 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     let done = false;
     const events = s.dataEvents?.();
     const completedEv = events?.completed?.();
-    const updatedEv = events?.dataUpdated?.();
     const cleanup = () => {
       if (done) return;
       done = true;
       clearTimeout(timeoutId);
       try { completedEv?.unsubscribe?.(null, onCompleted); } catch {}
-      try { updatedEv?.unsubscribe?.(null, onDataUpdated); } catch {}
       s.__tvCleanCancelGoto = null;
     };
 
@@ -613,22 +627,8 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
       });
     };
 
-    // Apply synchronously on first data arrival (before rAF paints TradingView's default 60-bar view)
-    const onDataUpdated = () => {
-      if (done || s.isStatusError?.() || s.bars?.()?.isEmpty?.()) return;
-      if (boxes.atRightEdge && isIntervalSwitch) {
-        const tIv = String(targetInterval || s.interval?.() || boxes.interval);
-        const { fromMs } = resolveTargetWindow(boxes, tIv, m, s, true);
-        const firstSec0 = s.bars?.()?.first?.()?.value?.[0];
-        if (Number.isFinite(firstSec0) && firstSec0 * 1000 <= fromMs) {
-          s.__tvCleanProgrammaticMove = true;
-          applyRightEdgeProjection(fromMs, boxes.rightFraction);
-          setTimeout(() => { s.__tvCleanProgrammaticMove = false; }, 120);
-        }
-      }
-    };
-    const onCompleted = () => runGoto();
-    try { updatedEv?.subscribe?.(null, onDataUpdated); } catch {}
+    // Run on next microtask after completed (before browser paint, and safe from re-entrancy inside dataUpdated)
+    const onCompleted = () => queueMicrotask(runGoto);
     try { completedEv?.subscribe?.(null, onCompleted, true); } catch {}
     const timeoutId = setTimeout(runGoto, 4500);
     s.__tvCleanCancelGoto = cleanup;
@@ -718,17 +718,21 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
         : null;
       const prevSession = this.sessionId?.();
 
-      // Pre-seed _pendingTimeRange on non-replay switches so first modifySeries fetches the historical range directly
-      if (m && !inReplay && cmp && boxes && (isIntervalSwitch || isSymbolSwitch) && !cmp.sessionChanged) {
+      // Pre-seed _pendingTimeRange ONLY on strictly historical non-replay switches (never in Live mode
+      // and never with future timestamps, which TradingView's server rejects with "Something went wrong")
+      if (m && !inReplay && cmp && boxes && !boxes.atRightEdge && (isIntervalSwitch || isSymbolSwitch) && !cmp.sessionChanged) {
         const targetIv = params.interval || this.interval?.();
         const { fromMs, toMs } = isIntervalSwitch
           ? boxReadWindow(boxes, targetIv, m)
           : boxes.current;
-        if (!boxes.atRightEdge || isIntervalSwitch) {
+        const nowSec = Math.floor(Date.now() / 1000);
+        const safeTo = Math.min(Math.ceil(toMs / 1000), nowSec);
+        const safeFrom = Math.floor(fromMs / 1000);
+        if (Number.isFinite(safeFrom) && Number.isFinite(safeTo) && safeFrom > 0 && safeTo > safeFrom) {
           this._pendingTimeRange = {
             type: "time-range",
-            from: Math.floor(fromMs / 1000),
-            to: Math.ceil(toMs / 1000),
+            from: safeFrom,
+            to: safeTo,
           };
         }
       }
@@ -790,7 +794,7 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     modelProto.switchToRealtime = wrapped;
   }
 
-  window.__tvCleanTimeLockV10 = true;
+  window.__tvCleanTimeLockV11 = true;
   return "patched-now";
 })()`;
 
