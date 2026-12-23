@@ -216,7 +216,7 @@ const DISABLE_ZOOM_ANIMATION_FN = `(() => {
 // never clobber user zoom intent, plus graceful RTH/ETH/24h session fallback.
 const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
   if (!location.pathname.startsWith("/chart")) return "skip";
-  if (window.__tvCleanTimeLockV9) return "patched";
+  if (window.__tvCleanTimeLockV10) return "patched";
 
   const cw = window.TradingViewApi?._chartWidgetCollection?.activeChartWidget?.value?.();
   const undoModel = cw?.model?.();
@@ -500,11 +500,13 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     let done = false;
     const events = s.dataEvents?.();
     const completedEv = events?.completed?.();
+    const updatedEv = events?.dataUpdated?.();
     const cleanup = () => {
       if (done) return;
       done = true;
       clearTimeout(timeoutId);
       try { completedEv?.unsubscribe?.(null, onCompleted); } catch {}
+      try { updatedEv?.unsubscribe?.(null, onDataUpdated); } catch {}
       s.__tvCleanCancelGoto = null;
     };
 
@@ -611,7 +613,22 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
       });
     };
 
-    const onCompleted = () => setTimeout(runGoto, 80);
+    // Apply synchronously on first data arrival (before rAF paints TradingView's default 60-bar view)
+    const onDataUpdated = () => {
+      if (done || s.isStatusError?.() || s.bars?.()?.isEmpty?.()) return;
+      if (boxes.atRightEdge && isIntervalSwitch) {
+        const tIv = String(targetInterval || s.interval?.() || boxes.interval);
+        const { fromMs } = resolveTargetWindow(boxes, tIv, m, s, true);
+        const firstSec0 = s.bars?.()?.first?.()?.value?.[0];
+        if (Number.isFinite(firstSec0) && firstSec0 * 1000 <= fromMs) {
+          s.__tvCleanProgrammaticMove = true;
+          applyRightEdgeProjection(fromMs, boxes.rightFraction);
+          setTimeout(() => { s.__tvCleanProgrammaticMove = false; }, 120);
+        }
+      }
+    };
+    const onCompleted = () => runGoto();
+    try { updatedEv?.subscribe?.(null, onDataUpdated); } catch {}
     try { completedEv?.subscribe?.(null, onCompleted, true); } catch {}
     const timeoutId = setTimeout(runGoto, 4500);
     s.__tvCleanCancelGoto = cleanup;
@@ -773,7 +790,7 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     modelProto.switchToRealtime = wrapped;
   }
 
-  window.__tvCleanTimeLockV9 = true;
+  window.__tvCleanTimeLockV10 = true;
   return "patched-now";
 })()`;
 
