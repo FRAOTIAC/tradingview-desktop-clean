@@ -216,7 +216,7 @@ const DISABLE_ZOOM_ANIMATION_FN = `(() => {
 // never clobber user zoom intent, plus graceful RTH/ETH/24h session fallback.
 const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
   if (!location.pathname.startsWith("/chart")) return "skip";
-  if (window.__tvCleanTimeLockV8) return "patched";
+  if (window.__tvCleanTimeLockV9) return "patched";
 
   const cw = window.TradingViewApi?._chartWidgetCollection?.activeChartWidget?.value?.();
   const undoModel = cw?.model?.();
@@ -317,22 +317,25 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
   };
 
   // Only active user gestures (pan/zoom) update CameraBoxes; passive switches preserve original intent.
+  // Works in Historical, Live, and Bar Replay modes so interval switches preserve date span + right margin everywhere.
   const captureUserGesture = (m) => {
     try {
       const s = m?.mainSeries?.();
       const ts = m?.timeScale?.();
-      if (!s || !ts || s.__tvCleanProgrammaticMove || isReplayActive(m)) return;
-      if (ts.rightOffset() >= -5) {
-        m.__tvCleanBoxes = null;
-        return;
-      }
+      if (!s || !ts || s.__tvCleanProgrammaticMove) return;
       const bounds = readVisibleBounds(m);
       if (!bounds) return;
       const iv = String(s.interval?.() || "1D");
+      const atRightEdge = ts.rightOffset() >= -5;
+      const lr = ts.logicalRange?.();
+      const slots = lr ? Math.max(1, lr.right() - lr.left()) : 100;
+      const rightFraction = atRightEdge ? Math.max(0, Math.min(0.85, Math.max(0, ts.rightOffset()) / slots)) : null;
       const prev = m.__tvCleanBoxes;
       m.__tvCleanBoxes = {
         interval: iv,
         current: bounds,
+        atRightEdge,
+        rightFraction,
         zoom: { ...(prev?.zoom || {}), [iv]: bounds },
       };
     } catch {}
@@ -369,16 +372,26 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     cwProto0._zoomOnWheel = wrappedWheel;
   }
 
-  // Ensure boxes exist when user hasn't gestured since script attached (e.g. already scrolled into history)
-  const getOrInitBoxes = (m) => {
-    if (m.__tvCleanBoxes) return m.__tvCleanBoxes;
+  // Ensure boxes exist when user hasn't gestured since script attached.
+  // For symbol switches, only lock when scrolled into history (!atRightEdge);
+  // for interval switches, preserve date span in Live, Historical, AND Bar Replay modes.
+  const getOrInitBoxes = (m, allowRightEdge = false) => {
     const ts = m.timeScale?.();
     const s = m.mainSeries?.();
-    if (!ts || !s || ts.rightOffset() >= -5) return null;
+    if (!ts || !s) return null;
+    if (m.__tvCleanBoxes) {
+      if (!allowRightEdge && m.__tvCleanBoxes.atRightEdge) return null;
+      return m.__tvCleanBoxes;
+    }
+    const atRightEdge = ts.rightOffset() >= -5;
+    if (!allowRightEdge && atRightEdge) return null;
     const bounds = readVisibleBounds(m);
     if (!bounds) return null;
     const iv = String(s.interval?.() || "1D");
-    m.__tvCleanBoxes = { interval: iv, current: bounds, zoom: { [iv]: bounds } };
+    const lr = ts.logicalRange?.();
+    const slots = lr ? Math.max(1, lr.right() - lr.left()) : 100;
+    const rightFraction = atRightEdge ? Math.max(0, Math.min(0.85, Math.max(0, ts.rightOffset()) / slots)) : null;
+    m.__tvCleanBoxes = { interval: iv, current: bounds, atRightEdge, rightFraction, zoom: { [iv]: bounds } };
     return m.__tvCleanBoxes;
   };
 
@@ -527,6 +540,30 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
       return false;
     };
 
+    const applyRightEdgeProjection = (fromMs, rightFraction) => {
+      const ts = m.timeScale?.();
+      const bars = s.bars?.();
+      const tm = ts?.tickMarks?.();
+      if (!ts || !bars || !tm) return false;
+      const firstBar = bars.first?.();
+      const lastBar = bars.last?.();
+      if (!firstBar || !lastBar) return false;
+      const minIdx = firstBar.index;
+      const lastIdx = lastBar.index;
+      const iFrom = tm.nearestIndex(fromMs);
+      if (!Number.isFinite(iFrom)) return false;
+
+      const capacity = getPlotCapacity(m);
+      const rf = Math.max(0, Math.min(0.85, rightFraction ?? 0.1));
+      const dataSlots = Math.max(1, lastIdx - Math.max(minIdx, Math.ceil(iFrom)) + 1);
+      const slots = Math.min(capacity, Math.max(5, dataSlots / (1 - rf)));
+      const toIdx = lastIdx + Math.min(slots * rf, slots - 1.00001);
+      const fromIdx = Math.max(minIdx, toIdx - slots + 1);
+      ts.zoomToBarsRange(fromIdx, toIdx);
+      m.lightUpdate?.();
+      return true;
+    };
+
     const runGoto = () => {
       cleanup();
       if (s.isStatusError?.() || s.bars?.()?.isEmpty?.()) return;
@@ -537,19 +574,31 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
       s.__tvCleanProgrammaticMove = true;
       if (m._lastAppliedGotoTimeRange) m._lastAppliedGotoTimeRange = null;
 
+      // In Live / Bar Replay right-edge interval switches: if fromMs is earlier than currently loaded bars
+      // and more history is available, pull history first via gotoTimeRange, then align right edge with rightFraction.
+      const bars0 = s.bars?.();
+      const firstSec0 = bars0?.first?.()?.value?.[0];
+      const needMoreHistory = Number.isFinite(firstSec0) && fromMs < firstSec0 * 1000 && !s.endOfData?.();
+
       const promise =
-        typeof m.gotoTimeRange === "function"
-          ? Promise.resolve(m.gotoTimeRange(fromMs, toMs)).catch(() => null)
-          : Promise.resolve(
-              m.gotoTime?.(midpoint({ fromMs, toMs }), {
-                targetPointAlignment: "center",
-                alignIfTargetPointIsVisible: true,
-                autoscaleAfterScroll: true,
-              })
-            ).catch(() => null);
+        boxes.atRightEdge && isIntervalSwitch && !needMoreHistory
+          ? Promise.resolve(applyRightEdgeProjection(fromMs, boxes.rightFraction))
+          : typeof m.gotoTimeRange === "function"
+            ? Promise.resolve(m.gotoTimeRange(fromMs, toMs)).then(() => {
+                if (boxes.atRightEdge && isIntervalSwitch) {
+                  applyRightEdgeProjection(fromMs, boxes.rightFraction);
+                }
+              }).catch(() => null)
+            : Promise.resolve(
+                m.gotoTime?.(midpoint({ fromMs, toMs }), {
+                  targetPointAlignment: "center",
+                  alignIfTargetPointIsVisible: true,
+                  autoscaleAfterScroll: true,
+                })
+              ).catch(() => null);
 
       promise.then(() => {
-        const hitEod = handleBoundaries(fromMs, toMs);
+        const hitEod = boxes.atRightEdge && isIntervalSwitch ? false : handleBoundaries(fromMs, toMs);
         // Passive projection updates only the active interval marker without overwriting user's boxes.current / zoom
         if (!hitEod && m.__tvCleanBoxes) {
           m.__tvCleanBoxes = { ...m.__tvCleanBoxes, interval: tIv };
@@ -643,29 +692,37 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
       try { cmp = this.compareSymbolParams?.(params); } catch {}
       const m = this.model?.();
       const inReplay = isReplayActive(m);
-      const boxes = m && !inReplay ? getOrInitBoxes(m) : null;
+      const isIntervalSwitch = Boolean(cmp?.intervalChanged);
+      const isSymbolSwitch = Boolean(cmp?.symbolChanged);
+      // Interval switches preserve date span in Live, Historical, AND Bar Replay modes;
+      // symbol switches only lock date when scrolled into history (not at realtime edge or during replay).
+      const boxes = m && (isIntervalSwitch || (!inReplay && (isSymbolSwitch || cmp?.sessionChanged)))
+        ? getOrInitBoxes(m, isIntervalSwitch)
+        : null;
       const prevSession = this.sessionId?.();
 
-      // Pre-seed _pendingTimeRange using boxReadWindow so first modifySeries fetches the historical range directly
-      if (m && !inReplay && cmp && boxes && (cmp.intervalChanged || cmp.symbolChanged) && !cmp.sessionChanged) {
+      // Pre-seed _pendingTimeRange on non-replay switches so first modifySeries fetches the historical range directly
+      if (m && !inReplay && cmp && boxes && (isIntervalSwitch || isSymbolSwitch) && !cmp.sessionChanged) {
         const targetIv = params.interval || this.interval?.();
-        const { fromMs, toMs } = cmp.intervalChanged
+        const { fromMs, toMs } = isIntervalSwitch
           ? boxReadWindow(boxes, targetIv, m)
           : boxes.current;
-        this._pendingTimeRange = {
-          type: "time-range",
-          from: Math.floor(fromMs / 1000),
-          to: Math.ceil(toMs / 1000),
-        };
+        if (!boxes.atRightEdge || isIntervalSwitch) {
+          this._pendingTimeRange = {
+            type: "time-range",
+            from: Math.floor(fromMs / 1000),
+            to: Math.ceil(toMs / 1000),
+          };
+        }
       }
 
       const res = origSetSymbolParams.call(this, params);
 
-      if (m && !inReplay && cmp) {
-        if (cmp.sessionChanged && prevSession && params.session && prevSession !== params.session) {
+      if (m && cmp) {
+        if (!inReplay && cmp.sessionChanged && prevSession && params.session && prevSession !== params.session) {
           armSessionGuard(m, this, prevSession, params.session, boxes, origSetSymbolParams);
-        } else if ((cmp.intervalChanged || cmp.symbolChanged) && boxes) {
-          scheduleGoto(m, this, boxes, params.interval || this.interval?.(), Boolean(cmp.intervalChanged));
+        } else if ((isIntervalSwitch || (!inReplay && isSymbolSwitch)) && boxes) {
+          scheduleGoto(m, this, boxes, params.interval || this.interval?.(), isIntervalSwitch);
         }
       }
       return res;
@@ -716,7 +773,7 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     modelProto.switchToRealtime = wrapped;
   }
 
-  window.__tvCleanTimeLockV8 = true;
+  window.__tvCleanTimeLockV9 = true;
   return "patched-now";
 })()`;
 
