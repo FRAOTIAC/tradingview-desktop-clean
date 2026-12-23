@@ -216,7 +216,7 @@ const DISABLE_ZOOM_ANIMATION_FN = `(() => {
 // never clobber user zoom intent, plus graceful RTH/ETH/24h session fallback.
 const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
   if (!location.pathname.startsWith("/chart")) return "skip";
-  if (window.__tvCleanTimeLockV11) return "patched";
+  if (window.__tvCleanTimeLockV12) return "patched";
 
   const cw = window.TradingViewApi?._chartWidgetCollection?.activeChartWidget?.value?.();
   const undoModel = cw?.model?.();
@@ -590,28 +590,46 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
       s.__tvCleanProgrammaticMove = true;
       if (m._lastAppliedGotoTimeRange) m._lastAppliedGotoTimeRange = null;
 
-      // In Live / Bar Replay right-edge interval switches: if fromMs is earlier than currently loaded bars
-      // and more history is available, pull history first via gotoTimeRange, then align right edge with rightFraction.
+      // In Bar Replay, loadDataTo(TimeRange) is ignored when fromMs < firstBar;
+      // use gotoTime(fromMs) first so timeScale.requestMoreHistoryPoints() loads earlier Replay bars,
+      // then frame the exact [fromMs, toMs] window in-memory via gotoTimeRange / applyRightEdgeProjection.
       const bars0 = s.bars?.();
       const firstSec0 = bars0?.first?.()?.value?.[0];
       const needMoreHistory = Number.isFinite(firstSec0) && fromMs < firstSec0 * 1000 && !s.endOfData?.();
+      const inReplayNow = isReplayActive(m);
 
-      const promise =
-        boxes.atRightEdge && isIntervalSwitch && !needMoreHistory
-          ? Promise.resolve(applyRightEdgeProjection(fromMs, boxes.rightFraction))
-          : typeof m.gotoTimeRange === "function"
-            ? Promise.resolve(m.gotoTimeRange(fromMs, toMs)).then(() => {
-                if (boxes.atRightEdge && isIntervalSwitch) {
-                  applyRightEdgeProjection(fromMs, boxes.rightFraction);
-                }
-              }).catch(() => null)
-            : Promise.resolve(
-                m.gotoTime?.(midpoint({ fromMs, toMs }), {
-                  targetPointAlignment: "center",
-                  alignIfTargetPointIsVisible: true,
-                  autoscaleAfterScroll: true,
-                })
-              ).catch(() => null);
+      let promise;
+      if (boxes.atRightEdge && isIntervalSwitch && !needMoreHistory) {
+        promise = Promise.resolve(applyRightEdgeProjection(fromMs, boxes.rightFraction));
+      } else if (inReplayNow && needMoreHistory && typeof m.gotoTime === "function") {
+        promise = Promise.resolve(
+          m.gotoTime(fromMs, {
+            targetPointAlignment: "left",
+            alignIfTargetPointIsVisible: true,
+            autoscaleAfterScroll: false,
+          })
+        ).then(() => {
+          if (boxes.atRightEdge && isIntervalSwitch) {
+            applyRightEdgeProjection(fromMs, boxes.rightFraction);
+          } else if (typeof m.gotoTimeRange === "function") {
+            return m.gotoTimeRange(fromMs, toMs);
+          }
+        }).catch(() => null);
+      } else if (typeof m.gotoTimeRange === "function") {
+        promise = Promise.resolve(m.gotoTimeRange(fromMs, toMs)).then(() => {
+          if (boxes.atRightEdge && isIntervalSwitch) {
+            applyRightEdgeProjection(fromMs, boxes.rightFraction);
+          }
+        }).catch(() => null);
+      } else {
+        promise = Promise.resolve(
+          m.gotoTime?.(midpoint({ fromMs, toMs }), {
+            targetPointAlignment: "center",
+            alignIfTargetPointIsVisible: true,
+            autoscaleAfterScroll: true,
+          })
+        ).catch(() => null);
+      }
 
       promise.then(() => {
         const hitEod = boxes.atRightEdge && isIntervalSwitch ? false : handleBoundaries(fromMs, toMs);
@@ -794,7 +812,7 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     modelProto.switchToRealtime = wrapped;
   }
 
-  window.__tvCleanTimeLockV11 = true;
+  window.__tvCleanTimeLockV12 = true;
   return "patched-now";
 })()`;
 
