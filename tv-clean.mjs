@@ -216,7 +216,7 @@ const DISABLE_ZOOM_ANIMATION_FN = `(() => {
 // never clobber user zoom intent, plus graceful RTH/ETH/24h session fallback.
 const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
   if (!location.pathname.startsWith("/chart")) return "skip";
-  if (window.__tvCleanTimeLockV13) return "patched";
+  if (window.__tvCleanTimeLockV14) return "patched";
 
   const cw = window.TradingViewApi?._chartWidgetCollection?.activeChartWidget?.value?.();
   const undoModel = cw?.model?.();
@@ -418,6 +418,65 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     return Math.max(50, Math.floor(w / minSpacing));
   };
 
+  // Apple HIG visual density floor: keep candles <= 24 CSS px wide (~55-65 bars on desktop, ~18 on mobile)
+  // so switching from intraday (5m/15m) to Daily always shows readable structure instead of a few giant bricks.
+  const getMinComfortableBars = (m) => {
+    const ts = m?.timeScale?.();
+    const w = ts?.width?.() || 1200;
+    return Math.max(20, Math.min(80, Math.floor(w / 24)));
+  };
+
+  // Subtle 1.2s translucent vertical highlight showing where the previous fine-timeframe range sits in the expanded coarse view
+  const flashSourceRangeHighlight = (m, srcFromMs, srcToMs) => {
+    try {
+      const ts = m?.timeScale?.();
+      const tm = ts?.tickMarks?.();
+      const table = document.querySelector(".chart-markup-table");
+      if (!ts || !tm || !table) return;
+      const iFrom = tm.nearestIndex(srcFromMs);
+      const iTo = tm.nearestIndex(srcToMs);
+      if (!Number.isFinite(iFrom) || !Number.isFinite(iTo)) return;
+      const spacing = ts.barSpacing?.() || 8;
+      const x1 = ts.indexToCoordinate(Math.min(iFrom, iTo)) - spacing / 2;
+      const x2 = ts.indexToCoordinate(Math.max(iFrom, iTo)) + spacing / 2;
+      if (!Number.isFinite(x1) || !Number.isFinite(x2)) return;
+
+      const rect = table.getBoundingClientRect();
+      const leftPx = Math.max(0, Math.min(rect.width, x1));
+      const rightPx = Math.max(leftPx + 4, Math.min(rect.width, x2));
+      const bandW = rightPx - leftPx;
+      // Skip if the band already covers almost the entire chart (no expansion occurred)
+      if (bandW <= 2 || bandW > rect.width * 0.78) return;
+
+      const old = document.getElementById("tv-clean-origin-band");
+      if (old) old.remove();
+
+      const band = document.createElement("div");
+      band.id = "tv-clean-origin-band";
+      Object.assign(band.style, {
+        position: "fixed",
+        left: Math.round(rect.left + leftPx) + "px",
+        top: Math.round(rect.top) + "px",
+        width: Math.round(bandW) + "px",
+        height: Math.round(Math.max(40, rect.height - 28)) + "px",
+        background: "rgba(91, 156, 246, 0.11)",
+        borderLeft: "1px solid rgba(91, 156, 246, 0.32)",
+        borderRight: "1px solid rgba(91, 156, 246, 0.32)",
+        pointerEvents: "none",
+        zIndex: "9999",
+        opacity: "0",
+        transition: "opacity 0.18s ease",
+      });
+      document.body.appendChild(band);
+      requestAnimationFrame(() => { band.style.opacity = "1"; });
+      setTimeout(() => {
+        band.style.transition = "opacity 0.35s ease";
+        band.style.opacity = "0";
+        setTimeout(() => band.remove(), 380);
+      }, 900);
+    } catch {}
+  };
+
   // Ported from untilt boxReadWindow: request enough range for either boxes.current or outer remembered box,
   // capped only by actual chart plot capacity so any window that fits on screen is preserved intact.
   const boxReadWindow = (boxes, targetIv, m) => {
@@ -439,17 +498,17 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     return { fromMs, toMs };
   };
 
-  // Ported from untilt targetBox + projectBox:
-  // ALWAYS preserve boxes.current [fromMs, toMs] unchanged whenever the target interval's bar count fits in [5, capacity].
-  // Only expand (via remembered coarser zoom shifted to midpoint) when < 5 bars,
-  // and only shrink symmetrically around midpoint when > plot capacity.
+  // Ported from untilt targetBox + projectBox, enhanced with HIG comfortable density floor:
+  // Preserve boxes.current [fromMs, toMs] unchanged whenever bar count fits in [minBars, capacity].
+  // When fine -> coarse would leave too few giant candles (< minBars), expand to remembered coarser zoom
+  // (or comfortable ~60-bar context) anchored at the same focal point, and flag expanded=true for the subtle highlight.
   const resolveTargetWindow = (boxes, targetIv, m, s, isIntervalSwitch) => {
     const tIv = String(targetIv || boxes.interval);
     const cur = boxes.current;
-    if (!isIntervalSwitch) return cur;
+    if (!isIntervalSwitch) return { ...cur, expanded: false };
 
     const capacity = getPlotCapacity(m);
-    const MIN_BARS = 5;
+    const minBars = getMinComfortableBars(m);
 
     // Measure actual bar count inside [cur.fromMs, cur.toMs] from loaded bars (fallback to trading-day estimate)
     const bars = s.bars?.();
@@ -464,7 +523,6 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
       if (Number.isFinite(firstSec) && Number.isFinite(lastSec) && lastSec > firstSec) {
         const fSec = cur.fromMs / 1000;
         const tSec = cur.toMs / 1000;
-        // Count exact bars via index lookup when range overlaps loaded bars
         if (tSec >= firstSec && fSec <= lastSec) {
           const ts = m.timeScale?.();
           const tm = ts?.tickMarks?.();
@@ -487,29 +545,37 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
       count = Math.round(spanDays / Math.max(1e-6, daysPerBar(tIv)));
     }
 
-    // 1. Fits within [5, capacity] -> preserve exact date window unchanged!
-    if (count >= MIN_BARS && count <= capacity) {
-      return cur;
+    // 1. Fits within [minBars, capacity] -> preserve exact date window unchanged!
+    if (count >= minBars && count <= capacity) {
+      return { ...cur, expanded: false };
     }
 
-    // 2. Too few bars (< 5, e.g. fine -> coarse) -> use remembered coarser box shifted to cur midpoint, or expand to ~20 bars
-    if (count < MIN_BARS) {
+    // 2. Too few bars (< minBars, e.g. 5m/15m -> 1D) -> expand to remembered coarser zoom or comfortable context
+    if (count < minBars) {
       const coarser = parseIntervalSec(tIv) > parseIntervalSec(boxes.interval);
       const remembered = coarser ? boxes.zoom?.[tIv] : null;
-      if (remembered) {
-        const shift = midpoint(cur) - midpoint(remembered);
-        return { fromMs: remembered.fromMs + shift, toMs: remembered.toMs + shift };
+      const dpb = daysPerBar(tIv);
+      const minSpanMs = minBars * dpb * 1.42 * DAY_MS;
+      const desiredSpanMs = remembered ? Math.max(remembered.toMs - remembered.fromMs, minSpanMs) : minSpanMs;
+
+      if (boxes.atRightEdge) {
+        // Right-edge (Live or Replay head): keep right anchor at cur.toMs and expand leftwards
+        return { fromMs: Math.floor(cur.toMs - desiredSpanMs), toMs: cur.toMs, expanded: true };
       }
       const center = midpoint(cur);
-      const half = 12 * daysPerBar(tIv) * 1.4 * DAY_MS;
-      return { fromMs: Math.floor(center - half), toMs: Math.ceil(center + half) };
+      const half = desiredSpanMs / 2;
+      return { fromMs: Math.floor(center - half), toMs: Math.ceil(center + half), expanded: true };
     }
 
-    // 3. Too many bars (> capacity, e.g. 1D multi-year -> 5m) -> shrink symmetrically around cur midpoint to fit capacity
-    const center = midpoint(cur);
+    // 3. Too many bars (> capacity, e.g. 1D multi-year -> 5m) -> shrink symmetrically around focal point
     const ratio = capacity / Math.max(capacity + 1, count);
+    if (boxes.atRightEdge) {
+      const span = (cur.toMs - cur.fromMs) * ratio;
+      return { fromMs: Math.floor(cur.toMs - span), toMs: cur.toMs, expanded: false };
+    }
+    const center = midpoint(cur);
     const half = ((cur.toMs - cur.fromMs) / 2) * ratio;
-    return { fromMs: Math.floor(center - half), toMs: Math.ceil(center + half) };
+    return { fromMs: Math.floor(center - half), toMs: Math.ceil(center + half), expanded: false };
   };
 
   const scheduleGoto = (m, s, boxes, targetInterval, isIntervalSwitch) => {
@@ -608,7 +674,7 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
       if (s.isStatusError?.() || s.bars?.()?.isEmpty?.()) return;
 
       const tIv = String(targetInterval || s.interval?.() || boxes.interval);
-      const { fromMs, toMs } = resolveTargetWindow(boxes, tIv, m, s, isIntervalSwitch);
+      const { fromMs, toMs, expanded } = resolveTargetWindow(boxes, tIv, m, s, isIntervalSwitch);
 
       s.__tvCleanProgrammaticMove = true;
       if (m._lastAppliedGotoTimeRange) m._lastAppliedGotoTimeRange = null;
@@ -657,6 +723,9 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
         const hitEod = boxes.atRightEdge && isIntervalSwitch ? false : handleBoundaries(fromMs, toMs);
         if (!hitEod && m.__tvCleanBoxes) {
           m.__tvCleanBoxes = { ...m.__tvCleanBoxes, interval: tIv };
+        }
+        if (!hitEod && expanded && boxes.current) {
+          setTimeout(() => flashSourceRangeHighlight(m, boxes.current.fromMs, boxes.current.toMs), 30);
         }
       }).finally(() => {
         setTimeout(() => {
@@ -809,7 +878,7 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     modelProto.switchToRealtime = wrapped;
   }
 
-  window.__tvCleanTimeLockV13 = true;
+  window.__tvCleanTimeLockV14 = true;
   return "patched-now";
 })()`;
 
