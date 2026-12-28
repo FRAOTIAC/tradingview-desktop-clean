@@ -216,7 +216,7 @@ const DISABLE_ZOOM_ANIMATION_FN = `(() => {
 // never clobber user zoom intent, plus graceful RTH/ETH/24h session fallback.
 const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
   if (!location.pathname.startsWith("/chart")) return "skip";
-  if (window.__tvCleanTimeLockV14) return "patched";
+  if (window.__tvCleanTimeLockV16) return "patched";
 
   const cw = window.TradingViewApi?._chartWidgetCollection?.activeChartWidget?.value?.();
   const undoModel = cw?.model?.();
@@ -426,54 +426,157 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     return Math.max(20, Math.min(80, Math.floor(w / 24)));
   };
 
-  // Subtle 1.2s translucent vertical highlight showing where the previous fine-timeframe range sits in the expanded coarse view
+  // Translucent focus band showing where the previous fine-timeframe range sits in the expanded coarse view.
+  // Tracks zoom and pan in real time via timeScale signals and fades out smoothly after the user stops.
   const flashSourceRangeHighlight = (m, srcFromMs, srcToMs) => {
     try {
       const ts = m?.timeScale?.();
-      const tm = ts?.tickMarks?.();
       const table = document.querySelector(".chart-markup-table");
-      if (!ts || !tm || !table) return;
-      const iFrom = tm.nearestIndex(srcFromMs);
-      const iTo = tm.nearestIndex(srcToMs);
-      if (!Number.isFinite(iFrom) || !Number.isFinite(iTo)) return;
-      const spacing = ts.barSpacing?.() || 8;
-      const x1 = ts.indexToCoordinate(Math.min(iFrom, iTo)) - spacing / 2;
-      const x2 = ts.indexToCoordinate(Math.max(iFrom, iTo)) + spacing / 2;
-      if (!Number.isFinite(x1) || !Number.isFinite(x2)) return;
+      if (!ts || !table) return;
 
-      const rect = table.getBoundingClientRect();
-      const leftPx = Math.max(0, Math.min(rect.width, x1));
-      const rightPx = Math.max(leftPx + 4, Math.min(rect.width, x2));
-      const bandW = rightPx - leftPx;
+      const INITIAL_HOLD_MS = 850;
+      const FADE_MS = 550;
+      const ACCEL_FADE_MS = 220;
+      const BORDER_COLOR = "rgba(91, 156, 246, 0.34)";
+
+      const computeRect = () => {
+        const tm = ts.tickMarks?.();
+        if (!tm) return null;
+        const iFrom = tm.nearestIndex(srcFromMs);
+        const iTo = tm.nearestIndex(srcToMs);
+        if (!Number.isFinite(iFrom) || !Number.isFinite(iTo)) return null;
+        const spacing = ts.barSpacing?.() || 8;
+        let rawX1 = ts.indexToCoordinate(Math.min(iFrom, iTo)) - spacing / 2;
+        let rawX2 = ts.indexToCoordinate(Math.max(iFrom, iTo)) + spacing / 2;
+        if (!Number.isFinite(rawX1) || !Number.isFinite(rawX2)) return null;
+        const minW = Math.max(6, Math.min(spacing, 32));
+        if (rawX2 - rawX1 < minW) {
+          const mid = (rawX1 + rawX2) / 2;
+          rawX1 = mid - minW / 2;
+          rawX2 = mid + minW / 2;
+        }
+        return { rawX1, rawX2 };
+      };
+
+      let tableRect = table.getBoundingClientRect();
+      const initGeo = computeRect();
+      if (!initGeo) return;
+      const initPlotW = Math.min(tableRect.width, ts.width?.() || tableRect.width);
+      const initW = Math.min(initPlotW, initGeo.rawX2) - Math.max(0, initGeo.rawX1);
       // Skip if the band already covers almost the entire chart (no expansion occurred)
-      if (bandW <= 2 || bandW > rect.width * 0.78) return;
+      if (initW <= 2 || initW > initPlotW * 0.78) return;
 
-      const old = document.getElementById("tv-clean-origin-band");
-      if (old) old.remove();
+      if (window.__tvCleanOriginBandCtrl?.destroy) {
+        window.__tvCleanOriginBandCtrl.destroy();
+      } else {
+        const old = document.getElementById("tv-clean-origin-band");
+        if (old) old.remove();
+      }
 
       const band = document.createElement("div");
       band.id = "tv-clean-origin-band";
       Object.assign(band.style, {
         position: "fixed",
-        left: Math.round(rect.left + leftPx) + "px",
-        top: Math.round(rect.top) + "px",
-        width: Math.round(bandW) + "px",
-        height: Math.round(Math.max(40, rect.height - 28)) + "px",
-        background: "rgba(91, 156, 246, 0.11)",
-        borderLeft: "1px solid rgba(91, 156, 246, 0.32)",
-        borderRight: "1px solid rgba(91, 156, 246, 0.32)",
+        background: "rgba(91, 156, 246, 0.10)",
+        borderLeft: "1px solid " + BORDER_COLOR,
+        borderRight: "1px solid " + BORDER_COLOR,
+        borderBottom: "2px solid rgba(91, 156, 246, 0.75)",
+        boxSizing: "border-box",
         pointerEvents: "none",
         zIndex: "9999",
         opacity: "0",
-        transition: "opacity 0.18s ease",
+        transition: "opacity 0.14s ease",
+        willChange: "left, width, opacity",
       });
-      document.body.appendChild(band);
-      requestAnimationFrame(() => { band.style.opacity = "1"; });
-      setTimeout(() => {
-        band.style.transition = "opacity 0.35s ease";
+
+      let destroyed = false;
+      let accelerated = false;
+      let fadeTimer = null;
+      let removeTimer = null;
+      const createdAt = performance.now();
+
+      const updatePosition = () => {
+        if (destroyed) return;
+        const geo = computeRect();
+        if (!geo) {
+          band.style.visibility = "hidden";
+          return;
+        }
+        const plotW = Math.min(tableRect.width, ts.width?.() || tableRect.width);
+        const cx1 = Math.max(0, geo.rawX1);
+        const cx2 = Math.min(plotW, geo.rawX2);
+        if (cx2 <= cx1) {
+          band.style.visibility = "hidden";
+          return;
+        }
+        band.style.visibility = "visible";
+        band.style.left = (tableRect.left + cx1) + "px";
+        band.style.top = tableRect.top + "px";
+        band.style.width = (cx2 - cx1) + "px";
+        band.style.height = Math.max(40, tableRect.height - 28) + "px";
+        band.style.borderLeftColor = geo.rawX1 >= 0 ? BORDER_COLOR : "transparent";
+        band.style.borderRightColor = geo.rawX2 <= plotW ? BORDER_COLOR : "transparent";
+      };
+
+      const startFade = (durationMs) => {
+        if (destroyed) return;
+        band.style.transition = "opacity " + (durationMs / 1000) + "s ease";
         band.style.opacity = "0";
-        setTimeout(() => band.remove(), 380);
-      }, 900);
+        clearTimeout(removeTimer);
+        removeTimer = setTimeout(destroy, durationMs + 40);
+      };
+
+      const onScaleChange = () => {
+        if (destroyed) return;
+        updatePosition();
+        // Keep tracking 1:1 while accelerating fade-out to 220ms on real user zoom/pan.
+        if (!accelerated && performance.now() - createdAt > 80) {
+          accelerated = true;
+          clearTimeout(fadeTimer);
+          startFade(ACCEL_FADE_MS);
+        }
+      };
+
+      const onResize = () => {
+        if (destroyed) return;
+        tableRect = table.getBoundingClientRect();
+        updatePosition();
+      };
+
+      const signals = [];
+      for (const name of ["logicalRangeChanged", "barSpacingChanged", "rightOffsetChanged"]) {
+        try {
+          const sig = ts[name]?.();
+          if (sig && typeof sig.subscribe === "function") {
+            sig.subscribe(null, onScaleChange);
+            signals.push(sig);
+          }
+        } catch {}
+      }
+
+      const destroy = () => {
+        if (destroyed) return;
+        destroyed = true;
+        clearTimeout(fadeTimer);
+        clearTimeout(removeTimer);
+        for (const sig of signals) {
+          try { sig.unsubscribe?.(null, onScaleChange); } catch {}
+        }
+        window.removeEventListener("resize", onResize);
+        band.remove();
+        if (window.__tvCleanOriginBandCtrl?.destroy === destroy) {
+          window.__tvCleanOriginBandCtrl = null;
+        }
+      };
+
+      window.__tvCleanOriginBandCtrl = { destroy, updatePosition, fromMs: srcFromMs, toMs: srcToMs };
+      updatePosition();
+      document.body.appendChild(band);
+      window.addEventListener("resize", onResize);
+      requestAnimationFrame(() => {
+        if (!destroyed) band.style.opacity = "1";
+      });
+      fadeTimer = setTimeout(() => startFade(FADE_MS), INITIAL_HOLD_MS);
     } catch {}
   };
 
@@ -581,6 +684,7 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
   const scheduleGoto = (m, s, boxes, targetInterval, isIntervalSwitch) => {
     if (!boxes || !boxes.current) return;
     if (s.__tvCleanCancelGoto) s.__tvCleanCancelGoto();
+    try { window.__tvCleanOriginBandCtrl?.destroy?.(); } catch {}
 
     let done = false;
     const events = s.dataEvents?.();
@@ -878,7 +982,7 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     modelProto.switchToRealtime = wrapped;
   }
 
-  window.__tvCleanTimeLockV14 = true;
+  window.__tvCleanTimeLockV16 = true;
   return "patched-now";
 })()`;
 
