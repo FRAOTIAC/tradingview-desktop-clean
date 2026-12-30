@@ -216,7 +216,7 @@ const DISABLE_ZOOM_ANIMATION_FN = `(() => {
 // never clobber user zoom intent, plus graceful RTH/ETH/24h session fallback.
 const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
   if (!location.pathname.startsWith("/chart")) return "skip";
-  if (window.__tvCleanTimeLockV17) return "patched";
+  if (window.__tvCleanTimeLockV19) return "patched";
 
   const cw = window.TradingViewApi?._chartWidgetCollection?.activeChartWidget?.value?.();
   const undoModel = cw?.model?.();
@@ -917,21 +917,62 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     };
   };
 
+  // Offset between TradingView's chart-local calendar ms (used by tickMarks / gotoTime)
+  // and standard UTC epoch ms (e.g. -18000000 in EST, -14400000 in EDT).
+  const getChartTzOffsetMs = (m, s) => {
+    try {
+      const lastBar = s?.bars?.()?.last?.();
+      const tm = m?.timeScale?.()?.tickMarks?.();
+      if (!lastBar || !tm || typeof tm.indexToTime !== "function") return 0;
+      const utcSec = lastBar.value?.[0];
+      const calTime = tm.indexToTime(lastBar.index)?.getTime?.();
+      if (Number.isFinite(utcSec) && Number.isFinite(calTime)) {
+        return calTime - utcSec * 1000;
+      }
+    } catch {}
+    return 0;
+  };
+
+  // Build an integer-second, past-only server TimeRange suitable for m.gotoTimeRange / loadDataTo.
+  // Keeps spans >= 5d (intraday) / 7d (DWM) to avoid landing inside holiday closures, and caps
+  // intraday requests at ~4,000 bars so TradingView's server accepts deep historical jumps.
+  const buildServerTimeRange = (fromMs, toMs, tIv, isDwm, nowMs) => {
+    const maxPastSec = Math.floor((nowMs - DAY_MS) / 1000);
+    const fSec = Math.floor(fromMs / 1000);
+    const tSec = Math.min(Math.ceil(toMs / 1000), maxPastSec);
+    if (!Number.isFinite(fSec) || !Number.isFinite(tSec) || fSec <= 0 || tSec <= fSec) return null;
+    const minRangeSec = isDwm ? 7 * 86400 : 5 * 86400;
+    const maxRangeSec = isDwm
+      ? 3650 * 86400
+      : Math.max(minRangeSec, Math.floor(4000 * daysPerBar(tIv) * 86400));
+    const midSec = Math.floor((fSec + tSec) / 2);
+    const spanSec = Math.max(minRangeSec, Math.min(maxRangeSec, tSec - fSec));
+    const reqToSec = Math.min(maxPastSec, Math.floor(midSec + spanSec / 2));
+    const reqFromSec = Math.max(86400, reqToSec - spanSec);
+    if (reqToSec <= reqFromSec || reqToSec - reqFromSec < minRangeSec || reqToSec > maxPastSec) {
+      return null;
+    }
+    return { reqFromMs: reqFromSec * 1000, reqToMs: reqToSec * 1000 };
+  };
+
   const scheduleGoto = (m, s, boxes, targetInterval, isIntervalSwitch) => {
     if (!boxes || !boxes.current) return;
     if (s.__tvCleanCancelGoto) s.__tvCleanCancelGoto();
     try { window.__tvCleanOriginBandCtrl?.destroy?.(); } catch {}
 
+    const myGen = (s.__tvCleanGotoGen = (s.__tvCleanGotoGen || 0) + 1);
+    let cancelled = false;
     let done = false;
     const events = s.dataEvents?.();
     const completedEv = events?.completed?.();
     const cleanup = (keepSwitching = false) => {
       if (done) return;
       done = true;
+      if (!keepSwitching) cancelled = true;
       clearTimeout(timeoutId);
       try { completedEv?.unsubscribe?.(null, onCompleted); } catch {}
-      s.__tvCleanCancelGoto = null;
-      if (!keepSwitching) {
+      if (s.__tvCleanCancelGoto === cleanup) s.__tvCleanCancelGoto = null;
+      if (!keepSwitching && s.__tvCleanGotoGen === myGen) {
         clearTimeout(s.__tvCleanSwitchTimer);
         s.__tvCleanSwitching = false;
       }
@@ -952,7 +993,12 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
         if (Number.isFinite(minIdx)) {
           ts.zoomToBarsRange(minIdx, Math.min(minIdx + 120, maxIdx));
         }
-        showToast(\`该周期/标的最早仅至 \${fmtDate(firstMs)}（已保留 \${fmtDate(midpoint(boxes.current))} 锚点，切回有数据周期将自动恢复）\`);
+        const eodType = s.endOfDataType?.();
+        if (eodType === "limit") {
+          showToast(\`该周期已达 TradingView 历史K线深度上限（最早至 \${fmtDate(firstMs)}），已保留 \${fmtDate(midpoint(boxes.current))} 锚点，切回更大周期将自动恢复\`);
+        } else {
+          showToast(\`该周期/标的最早仅至 \${fmtDate(firstMs)}（已保留 \${fmtDate(midpoint(boxes.current))} 锚点，切回有数据周期将自动恢复）\`);
+        }
         return true;
       }
 
@@ -1017,9 +1063,12 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
 
     const runGoto = () => {
       cleanup(true);
+      if (cancelled || s.__tvCleanGotoGen !== myGen) return;
       if (s.isStatusError?.() || s.bars?.()?.isEmpty?.()) {
-        clearTimeout(s.__tvCleanSwitchTimer);
-        s.__tvCleanSwitching = false;
+        if (s.__tvCleanGotoGen === myGen) {
+          clearTimeout(s.__tvCleanSwitchTimer);
+          s.__tvCleanSwitching = false;
+        }
         return;
       }
 
@@ -1028,7 +1077,7 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
       const { fromMs, toMs, expanded } = resolved;
 
       s.__tvCleanProgrammaticMove = true;
-      if (m._lastAppliedGotoTimeRange) m._lastAppliedGotoTimeRange = null;
+      if (!m._lastGotoTimeRange && m._lastAppliedGotoTimeRange) m._lastAppliedGotoTimeRange = null;
 
       const bars0 = s.bars?.();
       const firstSec0 = bars0?.first?.()?.value?.[0];
@@ -1036,14 +1085,13 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
       const inReplayNow = isReplayActive(m);
       const isDwm = Boolean(s.isDWM?.());
       const nowMs = Date.now();
-      const safeToMs = Math.min(toMs, nowMs - DAY_MS);
-      const canUseServerTimeRange =
+      const serverRange =
         !boxes.atRightEdge &&
         !inReplayNow &&
-        isDwm &&
         needMoreHistory &&
-        typeof m.gotoTimeRange === "function" &&
-        safeToMs - fromMs >= 7 * DAY_MS;
+        typeof m.gotoTimeRange === "function"
+          ? buildServerTimeRange(fromMs, toMs, tIv, isDwm, nowMs)
+          : null;
 
       const applyResolvedWindow = (r) => {
         if (r.useIndexWindow && Number.isFinite(r.fromIdx) && Number.isFinite(r.toIdx)) {
@@ -1057,42 +1105,149 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
         return applyInMemoryRange(r.fromMs, r.toMs);
       };
 
-      let promise;
-      if (boxes.atRightEdge && isIntervalSwitch) {
-        // Live / Replay right-edge: strictly client-side zoom on loaded bars (never sends loadDataTo)
-        promise = Promise.resolve(applyRightEdgeProjection(fromMs, boxes.rightFraction, resolved.targetBars));
-      } else if (!needMoreHistory) {
-        // Target window is already inside loaded bars: pure client-side zoom (zero server protocol calls)
-        promise = Promise.resolve(applyResolvedWindow(resolved));
-      } else if (canUseServerTimeRange) {
-        // Strictly historical Daily+ jump (e.g. 2005 NVDA -> AMZN 1D) with validated multi-day past range
-        promise = Promise.resolve(m.gotoTimeRange(fromMs, safeToMs)).catch(() => null);
-      } else if (typeof m.gotoTime === "function") {
-        // Safe history crawl via requestMoreHistoryPoints (works for Intraday & Replay without critical_error)
-        promise = Promise.resolve(
-          m.gotoTime(fromMs, {
+      const isStale = () => cancelled || s.__tvCleanGotoGen !== myGen;
+
+      const getFirstMsNow = () => {
+        const fSec = s.bars?.()?.first?.()?.value?.[0];
+        return Number.isFinite(fSec) ? fSec * 1000 : null;
+      };
+
+      const waitForHistoryOrEod = (targetFromMs, targetToMs, useDwm) => new Promise((resolve) => {
+        const startedAt = Date.now();
+        let lastFirstMs = getFirstMsNow();
+        let lastProgressAt = startedAt;
+        let kickCount = 0;
+        let finished = false;
+        const evs = s.dataEvents?.();
+        const compEv = evs?.completed?.();
+        const updEv = evs?.dataUpdated?.();
+
+        const finish = (ok) => {
+          if (finished) return;
+          finished = true;
+          clearInterval(pollTimer);
+          try { compEv?.unsubscribe?.(null, check); } catch {}
+          try { updEv?.unsubscribe?.(null, check); } catch {}
+          resolve(ok);
+        };
+
+        const check = () => {
+          if (finished) return;
+          if (isStale()) return finish(false);
+          const fMs = getFirstMsNow();
+          if (fMs !== null && (lastFirstMs === null || fMs < lastFirstMs)) {
+            lastFirstMs = fMs;
+            lastProgressAt = Date.now();
+          }
+          if (fMs !== null && fMs <= targetFromMs) return finish(true);
+          if (Boolean(s.endOfData?.())) return finish(true);
+          const now = Date.now();
+          if (now - startedAt >= 7000) return finish(true);
+          if (
+            fMs !== null &&
+            fMs > targetFromMs &&
+            now - lastProgressAt >= 700 &&
+            s.requestMoreDataAvailable?.() &&
+            kickCount < 4
+          ) {
+            kickCount++;
+            lastProgressAt = now;
+            if (typeof m.gotoTime === "function") {
+              Promise.resolve(
+                m.gotoTime(targetFromMs + (useDwm ? 0 : getChartTzOffsetMs(m, s)), {
+                  targetPointAlignment: "left",
+                  alignIfTargetPointIsVisible: true,
+                  autoscaleAfterScroll: false,
+                })
+              ).catch(() => {});
+            } else {
+              try { m.timeScale?.()?.requestMoreHistoryPoints?.(2000); } catch {}
+            }
+          }
+          if (kickCount >= 4 && now - lastProgressAt >= 1200) {
+            return finish(true);
+          }
+        };
+
+        try { compEv?.subscribe?.(null, check); } catch {}
+        try { updEv?.subscribe?.(null, check); } catch {}
+        const pollTimer = setInterval(check, 250);
+        check();
+      });
+
+      const settleAfterHistoryLoad = async () => {
+        if (isStale()) return { cancelled: true };
+        let firstMsNow = getFirstMsNow();
+        if (firstMsNow !== null && firstMsNow > fromMs && !s.endOfData?.()) {
+          const ok = await waitForHistoryOrEod(fromMs, toMs, isDwm);
+          if (!ok || isStale()) return { cancelled: true };
+          firstMsNow = getFirstMsNow();
+        }
+        const lSec = s.bars?.()?.last?.()?.value?.[0];
+        const lastMsNow = Number.isFinite(lSec) ? lSec * 1000 : null;
+        if (firstMsNow !== null && lastMsNow !== null && firstMsNow <= toMs && lastMsNow >= fromMs) {
+          const refreshed = resolveTargetWindow(boxes, tIv, m, s, isIntervalSwitch);
+          applyResolvedWindow(refreshed);
+          return { cancelled: false, expanded: refreshed.expanded };
+        }
+        return { cancelled: false, expanded: false };
+      };
+
+      const tryGotoTimeFallback = () => {
+        if (typeof m.gotoTime !== "function") return settleAfterHistoryLoad();
+        const targetCalMs = fromMs + (isDwm ? 0 : getChartTzOffsetMs(m, s));
+        return Promise.resolve(
+          m.gotoTime(targetCalMs, {
             targetPointAlignment: "left",
             alignIfTargetPointIsVisible: true,
             autoscaleAfterScroll: false,
           })
-        ).then(() => {
-          const refreshed = resolveTargetWindow(boxes, tIv, m, s, isIntervalSwitch);
-          applyResolvedWindow(refreshed);
-        }).catch(() => null);
+        )
+          .catch((err) => {
+            if (isStale() || /cancel|superseded/i.test(String(err))) return "__cancelled__";
+            return null;
+          })
+          .then((res) => (res === "__cancelled__" ? { cancelled: true } : settleAfterHistoryLoad()));
+      };
+
+      let promise;
+      if (boxes.atRightEdge && isIntervalSwitch) {
+        // Live / Replay right-edge: strictly client-side zoom on loaded bars (never sends loadDataTo)
+        promise = Promise.resolve(applyRightEdgeProjection(fromMs, boxes.rightFraction, resolved.targetBars))
+          .then(() => ({ cancelled: isStale(), expanded }));
+      } else if (!needMoreHistory) {
+        // Target window is already inside loaded bars: pure client-side zoom (zero server protocol calls)
+        promise = Promise.resolve(applyResolvedWindow(resolved))
+          .then(() => ({ cancelled: isStale(), expanded }));
+      } else if (serverRange) {
+        // Deep historical jump (DWM & Intraday) via server TimeRange to bypass the 20,000-bar rolling limit
+        promise = Promise.resolve(m.gotoTimeRange(serverRange.reqFromMs, serverRange.reqToMs))
+          .then(() => settleAfterHistoryLoad())
+          .catch((err) => {
+            if (isStale() || /cancel|superseded/i.test(String(err))) return { cancelled: true };
+            return tryGotoTimeFallback();
+          });
+      } else if (typeof m.gotoTime === "function") {
+        // Safe history crawl via requestMoreHistoryPoints (Replay or recent < 24h windows)
+        promise = tryGotoTimeFallback();
       } else {
-        promise = Promise.resolve(null);
+        promise = settleAfterHistoryLoad();
       }
 
-      promise.then(() => {
+      promise.then((res) => {
+        if (res?.cancelled || isStale()) return;
         const hitEod = boxes.atRightEdge && isIntervalSwitch ? false : handleBoundaries(fromMs, toMs);
         if (!hitEod && m.__tvCleanBoxes) {
           m.__tvCleanBoxes = { ...m.__tvCleanBoxes, interval: tIv };
         }
-        if (!hitEod && expanded && boxes.current) {
-          setTimeout(() => flashSourceRangeHighlight(m, boxes.current.fromMs, boxes.current.toMs), 30);
+        if (!hitEod && (res?.expanded ?? expanded) && boxes.current) {
+          setTimeout(() => {
+            if (!isStale()) flashSourceRangeHighlight(m, boxes.current.fromMs, boxes.current.toMs);
+          }, 30);
         }
       }).finally(() => {
         setTimeout(() => {
+          if (s.__tvCleanGotoGen !== myGen) return;
           s.__tvCleanProgrammaticMove = false;
           clearTimeout(s.__tvCleanSwitchTimer);
           s.__tvCleanSwitching = false;
@@ -1201,7 +1356,7 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
       if (isIntervalSwitch || isSymbolSwitch || isSessionSwitch) {
         this.__tvCleanSwitching = true;
         clearTimeout(this.__tvCleanSwitchTimer);
-        this.__tvCleanSwitchTimer = setTimeout(() => { this.__tvCleanSwitching = false; }, 4500);
+        this.__tvCleanSwitchTimer = setTimeout(() => { this.__tvCleanSwitching = false; }, 9000);
       }
 
       const res = origSetSymbolParams.call(this, params);
@@ -1256,7 +1411,7 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     modelProto.switchToRealtime = wrapped;
   }
 
-  window.__tvCleanTimeLockV17 = true;
+  window.__tvCleanTimeLockV19 = true;
   return "patched-now";
 })()`;
 
