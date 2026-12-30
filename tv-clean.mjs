@@ -216,7 +216,7 @@ const DISABLE_ZOOM_ANIMATION_FN = `(() => {
 // never clobber user zoom intent, plus graceful RTH/ETH/24h session fallback.
 const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
   if (!location.pathname.startsWith("/chart")) return "skip";
-  if (window.__tvCleanTimeLockV16) return "patched";
+  if (window.__tvCleanTimeLockV17) return "patched";
 
   const cw = window.TradingViewApi?._chartWidgetCollection?.activeChartWidget?.value?.();
   const undoModel = cw?.model?.();
@@ -329,16 +329,98 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     return null;
   };
 
+  // Convert standard UTC epoch ms to a TradingView bar index using ts.points()
+  // (never tickMarks().nearestIndex(), which stores chart-timezone-shifted timestamps).
+  const timeMsToIndex = (m, s, ms, align = "left") => {
+    const ts = m?.timeScale?.();
+    const bars = s?.bars?.();
+    const firstBar = bars?.first?.();
+    const lastBar = bars?.last?.();
+    if (!ts || !firstBar || !lastBar || !Number.isFinite(ms)) return null;
+    const minIdx = firstBar.index;
+    const maxIdx = lastBar.index;
+    const firstSec = firstBar.value?.[0];
+    const lastSec = lastBar.value?.[0];
+    const sec = ms / 1000;
+    if (Number.isFinite(firstSec) && sec <= firstSec) return minIdx;
+    if (Number.isFinite(lastSec) && sec >= lastSec) return maxIdx;
+
+    const clampIdx = (idx) => (Number.isFinite(idx) ? Math.max(minIdx, Math.min(maxIdx, idx)) : null);
+    const tp = ts.points?.();
+    if (tp && typeof tp.indexOf === "function" && typeof tp.closestIndexLeft === "function") {
+      const left = clampIdx(tp.closestIndexLeft(sec));
+      const right = clampIdx(tp.indexOf(sec, true));
+      if (align === "right") return right ?? left;
+      if (align === "nearest") {
+        if (left === null) return right;
+        if (right === null) return left;
+        if (left === right) return left;
+        const tl = ts.indexToTimePoint?.(left);
+        const tr = ts.indexToTimePoint?.(right);
+        if (Number.isFinite(tl) && Number.isFinite(tr)) {
+          return Math.abs(sec - tl) <= Math.abs(tr - sec) ? left : right;
+        }
+        return left;
+      }
+      return left ?? right;
+    }
+
+    const getSecAt = (idx) => {
+      const t = ts.indexToTimePoint?.(idx);
+      if (Number.isFinite(t)) return t;
+      const item = bars.search?.(idx) || bars.valueAt?.(idx);
+      return Array.isArray(item) ? item[0] : item?.value?.[0];
+    };
+    let lo = minIdx;
+    let hi = maxIdx;
+    while (hi - lo > 1) {
+      const mid = Math.floor((lo + hi) / 2);
+      const t = getSecAt(mid);
+      if (!Number.isFinite(t)) return null;
+      if (t <= sec) lo = mid;
+      else hi = mid;
+    }
+    if (align === "right") return getSecAt(lo) === sec ? lo : hi;
+    if (align === "nearest") {
+      const tl = getSecAt(lo);
+      const tr = getSecAt(hi);
+      if (Number.isFinite(tl) && Number.isFinite(tr)) {
+        return Math.abs(sec - tl) <= Math.abs(tr - sec) ? lo : hi;
+      }
+    }
+    return lo;
+  };
+
   // Only active user gestures (pan/zoom) update CameraBoxes when series is loaded (status === 3).
   const captureUserGesture = (m) => {
     try {
       const s = m?.mainSeries?.();
       const ts = m?.timeScale?.();
-      if (!s || !ts || s.__tvCleanProgrammaticMove || s.isStatusError?.()) return;
-      if (s.bars?.()?.isEmpty?.()) return;
+      if (!s || !ts || s.__tvCleanProgrammaticMove || s.__tvCleanSwitching || s.isStatusError?.()) return;
+      const bars = s.bars?.();
+      if (!bars || bars.isEmpty?.()) return;
       const bounds = readVisibleBounds(m);
       if (!bounds) return;
       const iv = String(s.interval?.() || "1D");
+      // Guard against mid-switch stale bars (e.g. interval already says "2" while bars are still 1D)
+      if (parseIntervalSec(iv) < 3600 && typeof bars.size === "function" && bars.size() >= 10) {
+        const lastBar = bars.last?.();
+        const firstBar = bars.first?.();
+        const maxIdx = lastBar?.index;
+        const minIdx = firstBar?.index;
+        if (Number.isFinite(maxIdx) && Number.isFinite(minIdx) && maxIdx - minIdx >= 5) {
+          const deltas = [];
+          for (let i = maxIdx; i > Math.max(minIdx, maxIdx - 5); i--) {
+            const t1 = ts.indexToTimePoint?.(i);
+            const t0 = ts.indexToTimePoint?.(i - 1);
+            if (Number.isFinite(t1) && Number.isFinite(t0) && t1 > t0) deltas.push(t1 - t0);
+          }
+          if (deltas.length >= 3) {
+            deltas.sort((a, b) => a - b);
+            if (deltas[Math.floor(deltas.length / 2)] >= 12 * 3600) return;
+          }
+        }
+      }
       // Sanity check: ignore degenerate spans (e.g. < 2 bars of current interval)
       const minSpanMs = parseIntervalSec(iv) * 1000 * 2;
       if (bounds.toMs - bounds.fromMs < minSpanMs) return;
@@ -440,10 +522,9 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
       const BORDER_COLOR = "rgba(91, 156, 246, 0.34)";
 
       const computeRect = () => {
-        const tm = ts.tickMarks?.();
-        if (!tm) return null;
-        const iFrom = tm.nearestIndex(srcFromMs);
-        const iTo = tm.nearestIndex(srcToMs);
+        const s = m?.mainSeries?.();
+        const iFrom = timeMsToIndex(m, s, srcFromMs, "left");
+        const iTo = timeMsToIndex(m, s, srcToMs, "left");
         if (!Number.isFinite(iFrom) || !Number.isFinite(iTo)) return null;
         const spacing = ts.barSpacing?.() || 8;
         let rawX1 = ts.indexToCoordinate(Math.min(iFrom, iTo)) - spacing / 2;
@@ -601,40 +682,68 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     return { fromMs, toMs };
   };
 
+  const validateRemembered = (boxes, tIv, cur, minBars, capacity, m, s, barsLoaded, firstSec, lastSec) => {
+    const coarser = parseIntervalSec(tIv) > parseIntervalSec(boxes.interval);
+    const remembered = coarser ? boxes.zoom?.[tIv] : null;
+    if (!remembered || !Number.isFinite(remembered.fromMs) || !Number.isFinite(remembered.toMs)) return null;
+    if (remembered.toMs <= remembered.fromMs) return null;
+    // Must actually be wider than the current visible span
+    if (remembered.toMs - remembered.fromMs < cur.toMs - cur.fromMs) return null;
+    // In right-edge mode, ignore stale historical memory from an unrelated earlier date
+    if (boxes.atRightEdge && remembered.toMs < cur.fromMs) return null;
+    let remBars = null;
+    if (barsLoaded && remembered.fromMs >= firstSec * 1000 && remembered.toMs <= lastSec * 1000) {
+      const rFrom = timeMsToIndex(m, s, remembered.fromMs, "left");
+      const rTo = timeMsToIndex(m, s, remembered.toMs, "left");
+      if (Number.isFinite(rFrom) && Number.isFinite(rTo)) {
+        remBars = Math.max(0, Math.floor(rTo) - Math.ceil(rFrom) + 1);
+      }
+    }
+    if (remBars === null) {
+      remBars = Math.round(((remembered.toMs - remembered.fromMs) / DAY_MS) / Math.max(1e-6, daysPerBar(tIv)));
+    }
+    if (remBars < minBars || remBars > capacity) return null;
+    return { box: remembered, bars: remBars };
+  };
+
   // Ported from untilt targetBox + projectBox, enhanced with HIG comfortable density floor:
   // Preserve boxes.current [fromMs, toMs] unchanged whenever bar count fits in [minBars, capacity].
-  // When fine -> coarse would leave too few giant candles (< minBars), expand to remembered coarser zoom
-  // (or comfortable ~60-bar context) anchored at the same focal point, and flag expanded=true for the subtle highlight.
+  // When fine -> coarse would leave too few giant candles (< minBars), expand in bar-index space
+  // (never distorted by overnight/weekend gaps) around the focal center or right edge.
   const resolveTargetWindow = (boxes, targetIv, m, s, isIntervalSwitch) => {
     const tIv = String(targetIv || boxes.interval);
     const cur = boxes.current;
-    if (!isIntervalSwitch) return { ...cur, expanded: false };
+    if (!isIntervalSwitch) {
+      return { ...cur, expanded: false, targetBars: null, useIndexWindow: false, fromIdx: null, toIdx: null };
+    }
 
     const capacity = getPlotCapacity(m);
     const minBars = getMinComfortableBars(m);
-
-    // Measure actual bar count inside [cur.fromMs, cur.toMs] from loaded bars (fallback to trading-day estimate)
+    const ts = m.timeScale?.();
     const bars = s.bars?.();
     let count = null;
     let firstSec = null;
     let lastSec = null;
-    if (bars && typeof bars.size === "function" && bars.size() > 0) {
+    let minIdx = null;
+    let maxIdx = null;
+    let iFrom = null;
+    let iTo = null;
+    const barsLoaded = Boolean(bars && typeof bars.size === "function" && bars.size() > 0);
+    if (barsLoaded) {
       const first = bars.first?.();
       const last = bars.last?.();
       firstSec = first?.value?.[0];
       lastSec = last?.value?.[0];
+      minIdx = first?.index;
+      maxIdx = last?.index;
       if (Number.isFinite(firstSec) && Number.isFinite(lastSec) && lastSec > firstSec) {
         const fSec = cur.fromMs / 1000;
         const tSec = cur.toMs / 1000;
         if (tSec >= firstSec && fSec <= lastSec) {
-          const ts = m.timeScale?.();
-          const tm = ts?.tickMarks?.();
-          if (tm && typeof tm.nearestIndex === "function") {
-            const iFrom = tm.nearestIndex(cur.fromMs);
-            const iTo = tm.nearestIndex(cur.toMs);
-            if (Number.isFinite(iFrom) && Number.isFinite(iTo)) {
-              count = Math.max(0, Math.floor(iTo) - Math.ceil(iFrom) + 1);
-            }
+          iFrom = timeMsToIndex(m, s, cur.fromMs, "left");
+          iTo = timeMsToIndex(m, s, cur.toMs, "left");
+          if (Number.isFinite(iFrom) && Number.isFinite(iTo)) {
+            count = Math.max(0, Math.floor(iTo) - Math.ceil(iFrom) + 1);
           }
           if (count === null) {
             const total = last.index - first.index + 1;
@@ -643,6 +752,14 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
         }
       }
     }
+    const overlapLoaded =
+      barsLoaded &&
+      Number.isFinite(firstSec) &&
+      Number.isFinite(lastSec) &&
+      Number.isFinite(minIdx) &&
+      Number.isFinite(maxIdx) &&
+      Number.isFinite(iFrom) &&
+      Number.isFinite(iTo);
     if (count === null) {
       const spanDays = (cur.toMs - cur.fromMs) / DAY_MS;
       count = Math.round(spanDays / Math.max(1e-6, daysPerBar(tIv)));
@@ -650,35 +767,154 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
 
     // 1. Fits within [minBars, capacity] -> preserve exact date window unchanged!
     if (count >= minBars && count <= capacity) {
-      return { ...cur, expanded: false };
+      return { ...cur, expanded: false, targetBars: null, useIndexWindow: false, fromIdx: null, toIdx: null };
     }
 
-    // 2. Too few bars (< minBars, e.g. 5m/15m -> 1D) -> expand to remembered coarser zoom or comfortable context
+    // 2. Too few bars (< minBars, e.g. 1m/5m -> 15m/1D) -> expand in bar-index space
     if (count < minBars) {
-      const coarser = parseIntervalSec(tIv) > parseIntervalSec(boxes.interval);
-      const remembered = coarser ? boxes.zoom?.[tIv] : null;
-      const dpb = daysPerBar(tIv);
-      const minSpanMs = minBars * dpb * 1.42 * DAY_MS;
-      const desiredSpanMs = remembered ? Math.max(remembered.toMs - remembered.fromMs, minSpanMs) : minSpanMs;
+      const validRem = validateRemembered(boxes, tIv, cur, minBars, capacity, m, s, barsLoaded && Number.isFinite(firstSec) && Number.isFinite(lastSec), firstSec, lastSec);
+      const desiredBars = validRem ? Math.min(capacity, Math.max(minBars, validRem.bars)) : minBars;
 
+      if (overlapLoaded) {
+        if (boxes.atRightEdge) {
+          const fromIdx = Math.max(minIdx, maxIdx - desiredBars + 1);
+          const fTime = ts?.indexToTimePoint?.(fromIdx);
+          return {
+            fromMs: Number.isFinite(fTime) ? fTime * 1000 : firstSec * 1000,
+            toMs: cur.toMs,
+            expanded: true,
+            targetBars: desiredBars,
+            useIndexWindow: false,
+            fromIdx,
+            toIdx: maxIdx,
+          };
+        }
+        const centerIdx = (iFrom + iTo) / 2;
+        const halfBars = (desiredBars - 1) / 2;
+        let rawFromIdx = centerIdx - halfBars;
+        let rawToIdx = centerIdx + halfBars;
+        if (rawToIdx > maxIdx) {
+          const shift = rawToIdx - maxIdx;
+          rawToIdx = maxIdx;
+          rawFromIdx -= shift;
+        }
+        if (rawFromIdx >= minIdx) {
+          const fTime = ts?.indexToTimePoint?.(Math.floor(rawFromIdx));
+          const tTime = ts?.indexToTimePoint?.(Math.ceil(rawToIdx));
+          return {
+            fromMs: Number.isFinite(fTime) ? fTime * 1000 : firstSec * 1000,
+            toMs: Number.isFinite(tTime) ? tTime * 1000 : lastSec * 1000,
+            expanded: true,
+            targetBars: desiredBars,
+            useIndexWindow: true,
+            fromIdx: rawFromIdx,
+            toIdx: rawToIdx,
+          };
+        }
+        const missingBars = minIdx - rawFromIdx;
+        const tTime = ts?.indexToTimePoint?.(Math.min(maxIdx, Math.ceil(rawToIdx)));
+        return {
+          fromMs: Math.floor(firstSec * 1000 - missingBars * daysPerBar(tIv) * 1.5 * DAY_MS),
+          toMs: Number.isFinite(tTime) ? tTime * 1000 : lastSec * 1000,
+          expanded: true,
+          targetBars: desiredBars,
+          useIndexWindow: false,
+          fromIdx: null,
+          toIdx: null,
+        };
+      }
+
+      const dpb = daysPerBar(tIv);
+      const minSpanMs = desiredBars * dpb * 1.42 * DAY_MS;
+      const desiredSpanMs = validRem ? Math.max(validRem.box.toMs - validRem.box.fromMs, minSpanMs) : minSpanMs;
       if (boxes.atRightEdge) {
-        // Right-edge (Live or Replay head): keep right anchor at cur.toMs and expand leftwards
-        return { fromMs: Math.floor(cur.toMs - desiredSpanMs), toMs: cur.toMs, expanded: true };
+        return {
+          fromMs: Math.floor(cur.toMs - desiredSpanMs),
+          toMs: cur.toMs,
+          expanded: true,
+          targetBars: desiredBars,
+          useIndexWindow: false,
+          fromIdx: null,
+          toIdx: null,
+        };
       }
       const center = midpoint(cur);
       const half = desiredSpanMs / 2;
-      return { fromMs: Math.floor(center - half), toMs: Math.ceil(center + half), expanded: true };
+      return {
+        fromMs: Math.floor(center - half),
+        toMs: Math.ceil(center + half),
+        expanded: true,
+        targetBars: desiredBars,
+        useIndexWindow: false,
+        fromIdx: null,
+        toIdx: null,
+      };
     }
 
-    // 3. Too many bars (> capacity, e.g. 1D multi-year -> 5m) -> shrink symmetrically around focal point
+    // 3. Too many bars (> capacity, e.g. 1D multi-year -> 5m) -> shrink symmetrically in bar-index space
+    if (overlapLoaded) {
+      if (boxes.atRightEdge) {
+        const fromIdx = Math.max(minIdx, maxIdx - capacity + 1);
+        const fTime = ts?.indexToTimePoint?.(fromIdx);
+        return {
+          fromMs: Number.isFinite(fTime) ? fTime * 1000 : firstSec * 1000,
+          toMs: cur.toMs,
+          expanded: false,
+          targetBars: capacity,
+          useIndexWindow: false,
+          fromIdx,
+          toIdx: maxIdx,
+        };
+      }
+      const centerIdx = (iFrom + iTo) / 2;
+      const halfBars = (capacity - 1) / 2;
+      let rawFromIdx = centerIdx - halfBars;
+      let rawToIdx = centerIdx + halfBars;
+      if (rawToIdx > maxIdx) {
+        const shift = rawToIdx - maxIdx;
+        rawToIdx = maxIdx;
+        rawFromIdx -= shift;
+      }
+      if (rawFromIdx < minIdx) {
+        rawFromIdx = minIdx;
+        rawToIdx = Math.min(maxIdx, minIdx + capacity - 1);
+      }
+      const fTime = ts?.indexToTimePoint?.(Math.floor(rawFromIdx));
+      const tTime = ts?.indexToTimePoint?.(Math.ceil(rawToIdx));
+      return {
+        fromMs: Number.isFinite(fTime) ? fTime * 1000 : firstSec * 1000,
+        toMs: Number.isFinite(tTime) ? tTime * 1000 : lastSec * 1000,
+        expanded: false,
+        targetBars: capacity,
+        useIndexWindow: true,
+        fromIdx: rawFromIdx,
+        toIdx: rawToIdx,
+      };
+    }
     const ratio = capacity / Math.max(capacity + 1, count);
     if (boxes.atRightEdge) {
       const span = (cur.toMs - cur.fromMs) * ratio;
-      return { fromMs: Math.floor(cur.toMs - span), toMs: cur.toMs, expanded: false };
+      return {
+        fromMs: Math.floor(cur.toMs - span),
+        toMs: cur.toMs,
+        expanded: false,
+        targetBars: capacity,
+        useIndexWindow: false,
+        fromIdx: null,
+        toIdx: null,
+      };
     }
     const center = midpoint(cur);
     const half = ((cur.toMs - cur.fromMs) / 2) * ratio;
-    return { fromMs: Math.floor(center - half), toMs: Math.ceil(center + half), expanded: false };
+    return {
+      fromMs: Math.floor(center - half),
+      toMs: Math.ceil(center + half),
+      expanded: false,
+      targetBars: capacity,
+      useIndexWindow: false,
+      fromIdx: null,
+      toIdx: null,
+    };
   };
 
   const scheduleGoto = (m, s, boxes, targetInterval, isIntervalSwitch) => {
@@ -689,12 +925,16 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     let done = false;
     const events = s.dataEvents?.();
     const completedEv = events?.completed?.();
-    const cleanup = () => {
+    const cleanup = (keepSwitching = false) => {
       if (done) return;
       done = true;
       clearTimeout(timeoutId);
       try { completedEv?.unsubscribe?.(null, onCompleted); } catch {}
       s.__tvCleanCancelGoto = null;
+      if (!keepSwitching) {
+        clearTimeout(s.__tvCleanSwitchTimer);
+        s.__tvCleanSwitching = false;
+      }
     };
 
     const handleBoundaries = (fromMs, toMs) => {
@@ -729,22 +969,25 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
       return false;
     };
 
-    const applyRightEdgeProjection = (fromMs, rightFraction) => {
+    const applyRightEdgeProjection = (fromMs, rightFraction, targetBars = null) => {
       const ts = m.timeScale?.();
       const bars = s.bars?.();
-      const tm = ts?.tickMarks?.();
-      if (!ts || !bars || !tm) return false;
+      if (!ts || !bars) return false;
       const firstBar = bars.first?.();
       const lastBar = bars.last?.();
       if (!firstBar || !lastBar) return false;
       const minIdx = firstBar.index;
       const lastIdx = lastBar.index;
-      const iFrom = tm.nearestIndex(fromMs);
-      if (!Number.isFinite(iFrom)) return false;
-
       const capacity = getPlotCapacity(m);
       const rf = Math.max(0, Math.min(0.85, rightFraction ?? 0.1));
-      const dataSlots = Math.max(1, lastIdx - Math.max(minIdx, Math.ceil(iFrom)) + 1);
+      let dataSlots = null;
+      if (Number.isFinite(targetBars) && targetBars > 0) {
+        dataSlots = Math.max(1, Math.min(lastIdx - minIdx + 1, targetBars));
+      } else {
+        const iFrom = timeMsToIndex(m, s, fromMs, "left");
+        if (!Number.isFinite(iFrom)) return false;
+        dataSlots = Math.max(1, lastIdx - Math.max(minIdx, Math.ceil(iFrom)) + 1);
+      }
       const slots = Math.min(capacity, Math.max(5, dataSlots / (1 - rf)));
       const toIdx = lastIdx + Math.min(slots * rf, slots - 1.00001);
       const fromIdx = Math.max(minIdx, toIdx - slots + 1);
@@ -756,13 +999,12 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     const applyInMemoryRange = (fromMs, toMs) => {
       const ts = m.timeScale?.();
       const bars = s.bars?.();
-      const tm = ts?.tickMarks?.();
-      if (!ts || !bars || !tm) return false;
+      if (!ts || !bars) return false;
       const firstBar = bars.first?.();
       const lastBar = bars.last?.();
       if (!firstBar || !lastBar) return false;
-      const iFrom = tm.nearestIndex(fromMs);
-      const iTo = tm.nearestIndex(toMs);
+      const iFrom = timeMsToIndex(m, s, fromMs, "left");
+      const iTo = timeMsToIndex(m, s, toMs, "left");
       if (!Number.isFinite(iFrom) || !Number.isFinite(iTo)) return false;
       const minIdx = firstBar.index;
       const maxIdx = lastBar.index;
@@ -774,11 +1016,16 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     };
 
     const runGoto = () => {
-      cleanup();
-      if (s.isStatusError?.() || s.bars?.()?.isEmpty?.()) return;
+      cleanup(true);
+      if (s.isStatusError?.() || s.bars?.()?.isEmpty?.()) {
+        clearTimeout(s.__tvCleanSwitchTimer);
+        s.__tvCleanSwitching = false;
+        return;
+      }
 
       const tIv = String(targetInterval || s.interval?.() || boxes.interval);
-      const { fromMs, toMs, expanded } = resolveTargetWindow(boxes, tIv, m, s, isIntervalSwitch);
+      const resolved = resolveTargetWindow(boxes, tIv, m, s, isIntervalSwitch);
+      const { fromMs, toMs, expanded } = resolved;
 
       s.__tvCleanProgrammaticMove = true;
       if (m._lastAppliedGotoTimeRange) m._lastAppliedGotoTimeRange = null;
@@ -798,13 +1045,25 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
         typeof m.gotoTimeRange === "function" &&
         safeToMs - fromMs >= 7 * DAY_MS;
 
+      const applyResolvedWindow = (r) => {
+        if (r.useIndexWindow && Number.isFinite(r.fromIdx) && Number.isFinite(r.toIdx)) {
+          const ts = m.timeScale?.();
+          if (ts) {
+            ts.zoomToBarsRange(r.fromIdx, r.toIdx);
+            m.lightUpdate?.();
+            return true;
+          }
+        }
+        return applyInMemoryRange(r.fromMs, r.toMs);
+      };
+
       let promise;
       if (boxes.atRightEdge && isIntervalSwitch) {
         // Live / Replay right-edge: strictly client-side zoom on loaded bars (never sends loadDataTo)
-        promise = Promise.resolve(applyRightEdgeProjection(fromMs, boxes.rightFraction));
+        promise = Promise.resolve(applyRightEdgeProjection(fromMs, boxes.rightFraction, resolved.targetBars));
       } else if (!needMoreHistory) {
         // Target window is already inside loaded bars: pure client-side zoom (zero server protocol calls)
-        promise = Promise.resolve(applyInMemoryRange(fromMs, toMs));
+        promise = Promise.resolve(applyResolvedWindow(resolved));
       } else if (canUseServerTimeRange) {
         // Strictly historical Daily+ jump (e.g. 2005 NVDA -> AMZN 1D) with validated multi-day past range
         promise = Promise.resolve(m.gotoTimeRange(fromMs, safeToMs)).catch(() => null);
@@ -817,7 +1076,8 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
             autoscaleAfterScroll: false,
           })
         ).then(() => {
-          applyInMemoryRange(fromMs, toMs);
+          const refreshed = resolveTargetWindow(boxes, tIv, m, s, isIntervalSwitch);
+          applyResolvedWindow(refreshed);
         }).catch(() => null);
       } else {
         promise = Promise.resolve(null);
@@ -834,6 +1094,8 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
       }).finally(() => {
         setTimeout(() => {
           s.__tvCleanProgrammaticMove = false;
+          clearTimeout(s.__tvCleanSwitchTimer);
+          s.__tvCleanSwitching = false;
           try { s.clearGotoDateResult?.(); } catch {}
         }, 150);
       });
@@ -923,17 +1185,29 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
       const inReplay = isReplayActive(m);
       const isIntervalSwitch = Boolean(cmp?.intervalChanged);
       const isSymbolSwitch = Boolean(cmp?.symbolChanged);
+      const isSessionSwitch = Boolean(cmp?.sessionChanged);
       // Interval switches preserve date span in Live, Historical, AND Bar Replay modes;
       // symbol switches only lock date when scrolled into history (not at realtime edge or during replay).
-      const boxes = m && (isIntervalSwitch || (!inReplay && (isSymbolSwitch || cmp?.sessionChanged)))
+      const boxes = m && (isIntervalSwitch || (!inReplay && (isSymbolSwitch || isSessionSwitch)))
         ? getOrInitBoxes(m, isIntervalSwitch)
         : null;
+      if (isSymbolSwitch && m?.__tvCleanBoxes) {
+        m.__tvCleanBoxes = {
+          ...m.__tvCleanBoxes,
+          zoom: { [m.__tvCleanBoxes.interval]: m.__tvCleanBoxes.current },
+        };
+      }
       const prevSession = this.sessionId?.();
+      if (isIntervalSwitch || isSymbolSwitch || isSessionSwitch) {
+        this.__tvCleanSwitching = true;
+        clearTimeout(this.__tvCleanSwitchTimer);
+        this.__tvCleanSwitchTimer = setTimeout(() => { this.__tvCleanSwitching = false; }, 4500);
+      }
 
       const res = origSetSymbolParams.call(this, params);
 
       if (m && cmp) {
-        if (!inReplay && cmp.sessionChanged && prevSession && params.session && prevSession !== params.session) {
+        if (!inReplay && isSessionSwitch && prevSession && params.session && prevSession !== params.session) {
           armSessionGuard(m, this, prevSession, params.session, boxes, origSetSymbolParams);
         } else if ((isIntervalSwitch || (!inReplay && isSymbolSwitch)) && boxes) {
           scheduleGoto(m, this, boxes, params.interval || this.interval?.(), isIntervalSwitch);
@@ -982,7 +1256,7 @@ const TIME_LOCK_AND_SESSION_GUARD_FN = `(() => {
     modelProto.switchToRealtime = wrapped;
   }
 
-  window.__tvCleanTimeLockV16 = true;
+  window.__tvCleanTimeLockV17 = true;
   return "patched-now";
 })()`;
 
